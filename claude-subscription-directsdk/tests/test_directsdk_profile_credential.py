@@ -205,18 +205,17 @@ def test_setup_probes_use_the_serving_profiles_login(ambient, tmp_path, monkeypa
 
 
 def test_the_launch_profiles_own_turn_keeps_its_login_under_multiplexing(ambient, tmp_path, monkeypatch):
-    """eva fork: a Desktop backend serving several profiles multiplexes, so core counts every task as routed, the
-    launch profile's own turns too. Core binds that profile's scope unstamped, and its login is the process's own:
+    """A Desktop backend serving several profiles multiplexes, so core counts every task as routed, the launch
+    profile's own turns too (#409). Core binds that profile's scope unstamped, and its login is the process's own:
     its turns keep the inherited login instead of being refused, as on one profile."""
-    home = None
     client, seen = _native(tmp_path, monkeypatch)
     try:
-        with multiplexed({}, home=home):
+        with multiplexed({}, home=None):
             assert client.create(**REQUEST).choices[0].message.content == "hello\n"
     finally:
         client.close()
     assert seen() == [AMBIENT]
-    with multiplexed({}, home=home):
+    with multiplexed({}, home=None):
         assert _apply({TOKEN: AMBIENT, "UNRELATED": "kept"}) == {TOKEN: AMBIENT, "UNRELATED": "kept"}
     # A served profile in the same process is still refused without a login of its own.
     with multiplexed({}), pytest.raises(Exception) as raised:
@@ -225,7 +224,7 @@ def test_the_launch_profiles_own_turn_keeps_its_login_under_multiplexing(ambient
 
 
 def test_cores_own_launch_turn_bind_keeps_the_launch_login(profile, tmp_path, monkeypatch):
-    """eva's shape, through core's own binder for a launch-profile turn on a multi-profile host
+    """The issue's repro, through core's own binder for a launch-profile turn on a multi-profile host
     (tui_gateway.launch_profile_policy.launch_profile_runtime_scope): no token anywhere and no claude_config_dir,
     the login lives in ~/.claude. The turn runs on it instead of being refused."""
     monkeypatch.delenv(TOKEN, raising=False)
@@ -256,28 +255,28 @@ def _settings(home, **settings):
 
 @contextmanager
 def _own_cron_fire():
-    """The launch profile's own job fired in process by a multiplexing gateway, through core's binder
-    (cron/scheduler.py _fire_secret_scope): its scope is stamped with the process home."""
+    """The launch profile's own job fired in process by a multiplexing gateway, bound by core's own
+    cron/scheduler.py _fire_secret_scope: its scope is stamped with the process home."""
     try:
         from cron.scheduler import _fire_secret_scope
     except ImportError:
-        pytest.skip("core without the in-process cron fire scope")
+        pytest.skip("core without cron.scheduler._fire_secret_scope")
     from agent.secret_scope import current_secret_scope_home, reset_multiplex_context, set_multiplex_context
     mode = set_multiplex_context(True)
     try:
         with _fire_secret_scope():
-            assert current_secret_scope_home() is not None  # stamped: session.10's unstamped exemption misses it
+            assert current_secret_scope_home() is not None  # stamped: the unstamped launch-profile case misses it
             yield
     finally:
         reset_multiplex_context(mode)
 
 
 def test_the_launch_profiles_own_cron_fire_keeps_its_login_when_it_says_so(profile, tmp_path, monkeypatch):
-    """eva's daily cron job, 2026-11-18: core stamps the launch profile's own in-process fire with the process home,
-    so session.10 counted it as served and refused it ("This profile has no Claude login of its own"). A profile whose
-    login is the inherited one says so with inherit_launch_login: true; its fires then run on that login. Without the
-    setting the refusal stands (claude_config_dir=~/.claude is no way out: Claude Code keys its Keychain login by
-    config directory)."""
+    """Core stamps the launch profile's own in-process cron fire with the process home (as it stamps that profile's
+    gateway turns under multiplexing), so it counts as served and is refused ("This profile has no Claude login of
+    its own"). A profile whose login is the inherited one says so with inherit_launch_login: true; its fires then
+    run on that login. Without the setting the refusal stands (claude_config_dir=~/.claude is no way out: Claude
+    Code keys its Keychain login by config directory)."""
     import directsdk_setup
     from hermes_constants import get_hermes_home
     monkeypatch.delenv(TOKEN, raising=False)
@@ -311,7 +310,9 @@ def _process_started_for(home):
     """This process as one started for ``home`` (a restart-safe cron worker, or a Desktop backend for that profile):
     core pins it as the routing process home."""
     import hermes_constants
-    previous = hermes_constants._PINNED_PROCESS_HERMES_HOME
+    if not hasattr(hermes_constants, "pin_process_hermes_home"):
+        pytest.skip("core without hermes_constants.pin_process_hermes_home")
+    previous = getattr(hermes_constants, "_PINNED_PROCESS_HERMES_HOME", None)
     hermes_constants.pin_process_hermes_home(home)
     try:
         yield
@@ -320,12 +321,13 @@ def _process_started_for(home):
 
 
 @contextmanager
-def _served_turn(home):
-    """A task of the profile at ``home``, bound as core binds it: home override plus a scope stamped with it."""
+def _served_turn(home, scope=None, stamp=None):
+    """A task of the profile at ``home`` (a stand-in for core's binders): home override plus a scope stamped with it
+    (or with ``stamp``)."""
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
     token = set_hermes_home_override(home)
     try:
-        with multiplexed({}, home=str(home)):
+        with multiplexed(scope or {}, home=str(stamp or home)):
             yield
     finally:
         reset_hermes_home_override(token)
@@ -349,43 +351,44 @@ def test_another_profile_never_inherits_the_launch_login_through_the_setting(pro
     from hermes_constants import get_hermes_home
     monkeypatch.delenv(TOKEN, raising=False)
     _settings(get_hermes_home(), inherit_launch_login=True)
-    for served in (_profile_home(tmp_path, "served-plain"), _profile_home(tmp_path, "served-opted", inherit_launch_login=True)):
+    served_homes = (_profile_home(tmp_path, "served-plain"),
+                    _profile_home(tmp_path, "served-opted", inherit_launch_login=True))
+    for served in served_homes:
         with _served_turn(served), pytest.raises(directsdk_setup.ClaudeCodeLoggedOut):
             _apply({"UNRELATED": "kept"})
 
 
 def test_a_backend_started_for_another_profile_never_lends_its_login_to_an_opted_in_profiles_job(profile, tmp_path,
                                                                                                 monkeypatch):
-    """Astra v2 finding: a Desktop backend started for profile X runs eva's job (Run now). Core binds eva's home, so
-    the plugin reads eva's true, but the login this process inherited is X's. The opt-in counts only when the process
-    was started for the profile that set it."""
+    """A Desktop backend started for profile X runs an opted-in profile's job (Run now). Core binds the opted-in
+    profile's home, so the plugin reads its true, but the login this process inherited is X's. The opt-in counts
+    only when the process was started for the profile that set it."""
     import directsdk_setup
     monkeypatch.delenv(TOKEN, raising=False)
-    eva = _profile_home(tmp_path, "eva-home", inherit_launch_login=True)
+    opted = _profile_home(tmp_path, "opted-home", inherit_launch_login=True)
     other = _profile_home(tmp_path, "other-home")
-    with _process_started_for(other), _served_turn(eva), pytest.raises(directsdk_setup.ClaudeCodeLoggedOut):
+    with _process_started_for(other), _served_turn(opted), pytest.raises(directsdk_setup.ClaudeCodeLoggedOut):
         _apply({"UNRELATED": "kept"})
 
 
 def test_core_cron_worker_never_honours_the_opt_in(profile, tmp_path, monkeypatch):
-    """Astra round 3: a managed gateway started for X can hand an opted-in profile's job to core's restart-safe
-    worker, which runs with that profile's home as its process home and X's HOME (so X's ~/.claude). The worker
-    can't show which gateway started it, so the opt-in never counts there; such a profile needs its own login.
-    Driven through core's own worker entry (cron/scheduler.py _run_external_worker_payload), so a change to core's
-    worker binding turns this red."""
-    import json
+    """Core's restart-safe worker process runs with the fired profile's home as its process home, whichever gateway
+    started it, so it can't show that the login it inherited is that profile's: the opt-in is never honoured inside
+    it. Core's real worker entry (cron/scheduler.py _run_external_worker_payload) binds the scope; the execution
+    claim (cron.executions.adopt_claimed_execution) and the job body (run_one_job) are stubs."""
     import directsdk_setup
     try:
-        from cron import scheduler
+        from cron import executions, scheduler
     except ImportError:
-        pytest.skip("core without the restart-safe cron worker")
-    if not hasattr(scheduler, "_run_external_worker_payload"):
-        pytest.skip("core without the restart-safe cron worker")
+        pytest.skip("core without cron.scheduler / cron.executions")
+    for module, name in ((scheduler, "_run_external_worker_payload"), (executions, "adopt_claimed_execution")):
+        if not hasattr(module, name):
+            pytest.skip("core without %s.%s" % (module.__name__, name))
     monkeypatch.delenv(TOKEN, raising=False)
-    eva = _profile_home(tmp_path, "eva-home", inherit_launch_login=True)
-    monkeypatch.setenv("HERMES_HOME", str(eva))  # the worker's env: HERMES_HOME is the fired profile's
+    opted = _profile_home(tmp_path, "opted-home", inherit_launch_login=True)
+    monkeypatch.setenv("HERMES_HOME", str(opted))  # the worker's env: HERMES_HOME is the fired profile's
     payload, ack = tmp_path / "payload.json", tmp_path / "exec-1.ready"
-    payload.write_text(json.dumps({"job": {"id": "job-1", "execution_id": "exec-1"}, "profile_home": str(eva),
+    payload.write_text(json.dumps({"job": {"id": "job-1", "execution_id": "exec-1"}, "profile_home": str(opted),
                                    "multiplex_active": True}), encoding="utf-8")
     outcome = []
 
@@ -397,7 +400,7 @@ def test_core_cron_worker_never_honours_the_opt_in(profile, tmp_path, monkeypatc
             outcome.append("refused")
         return True
 
-    monkeypatch.setattr("cron.executions.adopt_claimed_execution",
+    monkeypatch.setattr(executions, "adopt_claimed_execution",
                         lambda execution_id: {"id": execution_id, "status": "running"})
     monkeypatch.setattr(scheduler, "run_one_job", run)
     assert scheduler._run_external_worker_payload(payload, ack) is True
@@ -413,3 +416,124 @@ def test_a_cron_worker_for_a_served_profile_is_still_refused(profile, tmp_path, 
     monkeypatch.delenv(TOKEN, raising=False)
     with multiplexed({}, home=str(get_routing_process_hermes_home())), pytest.raises(directsdk_setup.ClaudeCodeLoggedOut):
         _apply({"UNRELATED": "kept"})
+
+
+INHERITED = {TOKEN: AMBIENT, "ANTHROPIC_CUSTOM_HEADERS": "x-inherited: 1", "CLAUDE_CONFIG_DIR": "/inherited-login"}
+OWN_LOGINS = {"scoped-dir": ({"CLAUDE_CONFIG_DIR": "/profile-login"}, {}),
+              "scoped-token": ({TOKEN: PROFILE}, {}),
+              "setting-dir": ({}, {"claude_config_dir": "/profile-login"})}
+
+
+@pytest.mark.parametrize("exemption", ["unstamped", "opt-in"])
+@pytest.mark.parametrize("own", sorted(OWN_LOGINS))
+def test_an_exempt_profile_keeps_its_own_login_exactly_as_when_served(profile, monkeypatch, exemption, own):
+    """An exemption only replaces the refusal. A profile with a token or directory of its own gets exactly what a
+    served profile with that login gets; it never falls back to the inherited token, headers or directory."""
+    from hermes_constants import get_hermes_home
+    monkeypatch.delenv(TOKEN, raising=False)
+    home = get_hermes_home()
+    scope, settings = OWN_LOGINS[own]
+    opt_in = {"inherit_launch_login": True} if exemption == "opt-in" else {}
+    stamp = None if exemption == "unstamped" else str(home)
+    _settings(home, **opt_in)
+    with multiplexed({}, home=stamp):
+        assert _apply(dict(INHERITED)) == INHERITED  # the exemption is in force here
+    _settings(home, **settings)
+    with multiplexed(scope):
+        served = _apply(dict(INHERITED))
+    assert served.get(TOKEN) != AMBIENT and "ANTHROPIC_CUSTOM_HEADERS" not in served
+    _settings(home, **opt_in, **settings)
+    with multiplexed(scope, home=stamp):
+        assert _apply(dict(INHERITED)) == served
+
+
+def test_a_managed_true_does_not_opt_a_profile_in(profile, tmp_path, monkeypatch):
+    """The opt-in is read from the profile's own config.yaml: a machine-wide managed true reaches the merged config
+    but turns nothing on for a profile that omitted the setting or set it false."""
+    import directsdk_setup
+    from hermes_cli import managed_scope
+    from hermes_constants import get_hermes_home
+    monkeypatch.delenv(TOKEN, raising=False)
+    managed = _profile_home(tmp_path, "managed", inherit_launch_login=True)
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    managed_scope.invalidate_managed_cache()
+    try:
+        for settings in ({}, {"inherit_launch_login": False}):
+            _settings(get_hermes_home(), **settings) if settings else None
+            assert directsdk_setup._setting(directsdk_setup.INHERIT_LOGIN_SETTING) is True  # the overlay is live
+            with _own_cron_fire(), pytest.raises(directsdk_setup.ClaudeCodeLoggedOut):
+                _apply({"UNRELATED": "kept"})
+    finally:
+        monkeypatch.delenv("HERMES_MANAGED_DIR")
+        managed_scope.invalidate_managed_cache()
+
+
+def test_a_malformed_profile_config_does_not_opt_in(profile, monkeypatch):
+    """A config that no longer parses counts as off, even after a good read with true: core's last-good fallback
+    must not keep the login switch on."""
+    import directsdk_setup
+    from hermes_constants import get_hermes_home
+    monkeypatch.delenv(TOKEN, raising=False)
+    home = get_hermes_home()
+    _settings(home, inherit_launch_login=True)
+    with _own_cron_fire():
+        assert directsdk_setup._setting(directsdk_setup.INHERIT_LOGIN_SETTING) is True
+        assert _apply({"UNRELATED": "kept"}) == {"UNRELATED": "kept"}
+    (home / "config.yaml").write_text((home / "config.yaml").read_text(encoding="utf-8") + "  : [unclosed\n",
+                                      encoding="utf-8")
+    with _own_cron_fire(), pytest.raises(directsdk_setup.ClaudeCodeLoggedOut):
+        _apply({"UNRELATED": "kept"})
+
+
+@pytest.mark.parametrize("process, config, stamp", [("other", "opted", "opted"), ("opted", "other", "opted"),
+                                                     ("opted", "opted", "other")],
+                         ids=["process-home-differs", "config-home-differs", "stamp-differs"])
+def test_the_opt_in_needs_the_stamp_the_config_home_and_the_process_home_to_agree(profile, tmp_path, monkeypatch,
+                                                                                  process, config, stamp):
+    """Each of the three homes is moved alone (every profile here opts in, so only the comparison can refuse)."""
+    import directsdk_setup
+    monkeypatch.delenv(TOKEN, raising=False)
+    homes = {name: _profile_home(tmp_path, name, inherit_launch_login=True) for name in ("opted", "other")}
+    with _process_started_for(homes["opted"]), _served_turn(homes["opted"]):
+        assert _apply({"UNRELATED": "kept"}) == {"UNRELATED": "kept"}  # all three agree: kept
+    with _process_started_for(homes[process]), _served_turn(homes[config], stamp=homes[stamp]):
+        with pytest.raises(directsdk_setup.ClaudeCodeLoggedOut):
+            _apply({"UNRELATED": "kept"})
+
+
+@pytest.mark.parametrize("exemption", ["unstamped", "opt-in"])
+@pytest.mark.parametrize("worker", ["env-marker", "worker-main"])
+def test_no_exemption_inside_cores_cron_worker_process(profile, monkeypatch, exemption, worker):
+    """Inside core's restart-safe cron worker (its env marker, or ``python -m cron.scheduler`` as __main__) neither
+    exemption applies."""
+    import directsdk_setup
+    from hermes_constants import get_hermes_home
+    monkeypatch.delenv(TOKEN, raising=False)
+    home = get_hermes_home()
+    _settings(home, inherit_launch_login=True)
+    stamp = None if exemption == "unstamped" else str(home)
+    with multiplexed({}, home=stamp):
+        assert _apply({"UNRELATED": "kept"}) == {"UNRELATED": "kept"}
+    if worker == "env-marker":
+        monkeypatch.setenv("_HERMES_CRON_EXTERNAL_WORKER", "exec-1")
+    else:
+        monkeypatch.setitem(sys.modules, "__main__", SimpleNamespace(__spec__=SimpleNamespace(name="cron.scheduler")))
+    with multiplexed({}, home=stamp), pytest.raises(directsdk_setup.ClaudeCodeLoggedOut):
+        _apply({"UNRELATED": "kept"})
+
+
+def test_the_unstamped_exemption_needs_multiplexing(profile, tmp_path, monkeypatch):
+    """Outside multiplexing an unstamped scope under another profile's home override (a per-profile backend) is a
+    served profile as before, and is refused without a login of its own."""
+    import directsdk_setup
+    from agent.secret_scope import reset_secret_scope, set_secret_scope
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    monkeypatch.delenv(TOKEN, raising=False)
+    override = set_hermes_home_override(_profile_home(tmp_path, "served"))
+    bound = set_secret_scope({})
+    try:
+        with pytest.raises(directsdk_setup.ClaudeCodeLoggedOut):
+            _apply({"UNRELATED": "kept"})
+    finally:
+        reset_secret_scope(bound)
+        reset_hermes_home_override(override)
