@@ -1285,7 +1285,9 @@ class Client:
         # Hermes owns memory and instructions. --setting-sources '' leaves auto memory and the managed
         # CLAUDE.md loading, and native would put them in the conversation as a reminder on the user's
         # turn, where Claude reads Claude Code's notes as text smuggled into the user's message (#195).
-        env.update(CLAUDE_CODE_DISABLE_AUTO_MEMORY='1', CLAUDE_CODE_DISABLE_CLAUDE_MDS='1')
+        # Disable native @path expansion, which can inject a synthetic Read without a Hermes tool call (#467).
+        env.update(CLAUDE_CODE_DISABLE_AUTO_MEMORY='1', CLAUDE_CODE_DISABLE_CLAUDE_MDS='1',
+                   CLAUDE_CODE_DISABLE_FILE_MENTIONS='1')
         return env, resolved, upstream, billed
 
     def _run(self, request, kwargs, body, manifest, names, system, frames):

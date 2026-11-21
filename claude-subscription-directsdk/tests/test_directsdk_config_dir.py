@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from test_directsdk_config_dir import PLUGIN_NAME, popen_from_run
+from conftest import PLUGIN_NAME, popen_from_run
 from test_directsdk import FAKE
 from test_directsdk_setup import PINNED_PICKER, PRO
 
