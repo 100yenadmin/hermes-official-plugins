@@ -539,6 +539,25 @@ def test_unexpected_suffix_rebuilds(rig):
     assert len(rig.spawned()) == 2
 
 
+def test_session_handles_malformed_tool_arguments_in_history(rig):
+    messages = [
+        {'role': 'user', 'content': 'call probe'},
+        {'role': 'assistant', 'content': '', 'tool_calls': [
+            {'id': 'call_1', 'type': 'function', 'function': {'name': 'probe', 'arguments': '{"key":'}},
+        ]},
+        {'role': 'tool', 'tool_call_id': 'call_1', 'content': 'ok'},
+        {'role': 'user', 'content': 'continue'},
+    ]
+    first = step(rig.client(), messages)
+    assert first.usage.model_dump()['native_admission']['session'] == 'cold'
+    assert rig.upstream.bodies[-1]['messages'][1]['content'][0]['input'] == {'_unparsed_arguments': '{"key":'}
+
+    messages += [as_history(first), {'role': 'user', 'content': 'again'}]
+    second = step(rig.client(), messages)
+    assert second.usage.model_dump()['native_admission']['session'] == 'reused'
+    assert len(rig.spawned()) == 1
+
+
 def test_cancel_kills_the_session_mode(rig):
     rig.upstream.hang.set()
     client = rig.client()
