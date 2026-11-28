@@ -202,6 +202,8 @@ for line in sys.stdin:
             out({'type':'assistant','error':os.environ['NATIVE_ERROR'],'message':{'role':'assistant','model':'<synthetic>','content':[{'type':'text','text':'limit reached'}]}})
             out({'type':'result','subtype':'success','is_error':True,'num_turns':1})
         elif row['type'] == 'user':
+            if row['message']['content'][0].get('text', '').split(' ', 1)[0] in ('/skills', '/help', '/cost'):
+                assert row.get('text_not_typed') is True
             query()
 '''
 
@@ -408,6 +410,17 @@ def test_one_native_serves_tool_rounds_and_turns_with_hermes_results(rig):
     assert json.loads(argv[argv.index('--mcp-config') + 1]) == {'mcpServers': {'hermes': {'type': 'sdk', 'name': 'hermes'}}}
     # The carrier is the baseline one, so a later rebuild (or a cold client) replays it unchanged.
     assert second.choices[0].message.reasoning_details[0]['type'] == directsdk.CARRIER
+
+
+def test_builtin_command_text_reaches_claude_in_a_new_and_reused_session(rig):
+    messages = [{'role': 'user', 'content': '/help first'}]
+    first = step(rig.client(), messages)
+    assert first.choices[0].message.content == 'echo /help first'
+    messages += [as_history(first), {'role': 'user', 'content': '/skills next'}]
+    second = step(rig.client(), messages)
+    assert second.choices[0].message.content == 'echo /skills next'
+    assert second.usage.native_admission.session == 'reused'
+    assert len(rig.spawned()) == 1
 
 
 def test_restart_replays_string_tool_results_as_kept_alive_mcp_blocks(rig):

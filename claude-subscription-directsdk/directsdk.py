@@ -588,6 +588,9 @@ def replay_history(frames, send, receive, names=None, session=False, exited=None
         frame = copy.deepcopy(frame)
         if frame['type'] == 'user' and index < len(frames) - 1:
             frame['shouldQuery'] = False
+        elif frame['type'] == 'user':
+            # Hermes' query is text, even when it starts with a native command such as /skills (#550).
+            frame['text_not_typed'] = True
         send(frame)
         if frame.get('shouldQuery') is False:
             while True:
@@ -1644,6 +1647,7 @@ class Client:
                 session.attach(request)
                 if session.expect == 'user':
                     frame = copy.deepcopy(frames[-1])
+                    frame['text_not_typed'] = True
                     # Anchor on the whole frame as sent.
                     session.admission.rearm(timeout, frame['message']['content'])
                     session.send(frame)
