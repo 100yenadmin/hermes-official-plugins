@@ -78,6 +78,12 @@ Session mode carries main's per-request checks on every step.
 - A changed `upstream_ca_file` (another path, new content, or added or removed while Hermes exports the same bundle) starts a new session instead of reusing one that trusts the old bundle.
 - The first-run login settle drops `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` unless you exported it, as main's `/usage` probe does.
 
+## [Unreleased]
+
+### Fixed
+
+- A relay that cannot reach Anthropic at all (network or host unreachable, or a failed name lookup) now reaches Hermes as a connection failure, so Hermes retries it and runs its auto-recovery instead of ending the turn on an unclassified error (#549). These failures used to be labelled only `OSError` or `gaierror`, which Hermes could not read. The label now names the errno (`OSError.ENETUNREACH`), and a plain `OSError` with any other errno stays as before (thanks @ruben2000de for the report and the offline reproduction).
+
 ## [0.4.1] - 2026-11-24
 
 ### Added
