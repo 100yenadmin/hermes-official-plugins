@@ -209,14 +209,19 @@ _UNPARSED_ARGUMENTS_CAP = 2000
 
 
 def _parse_tool_arguments(args):
-    """Return the wire input and, on a parse failure, the exact malformed text."""
+    """Return the wire input and, for a fallback, its reason and exact source text."""
     if not isinstance(args, str):
         return args, None
     try:
         parsed = json.loads(args)
     except ValueError as err:
         logger.warning('Malformed JSON in assistant tool_calls arguments (%s); preserving bounded raw text', err)
-        return {'_unparsed_arguments': args[:_UNPARSED_ARGUMENTS_CAP]}, args
+        return {'_unparsed_arguments': args[:_UNPARSED_ARGUMENTS_CAP]}, ('unparsed', args)
+    if not isinstance(parsed, dict):
+        # A tool_use input must be an object: a list or scalar would 400 every retry of the same history.
+        logger.warning('Assistant tool_calls arguments are JSON %s, not an object; preserving bounded raw text',
+                       type(parsed).__name__)
+        return {'_unparsed_arguments': args[:_UNPARSED_ARGUMENTS_CAP]}, ('non-object', args)
     return parsed, None
 
 
@@ -224,11 +229,11 @@ def projection(message, *, for_comparison=False):
     calls = []
     for tc in message.get('tool_calls') or []:
         f = tc['function']
-        wire_input, unparsed = _parse_tool_arguments(f['arguments'])
+        wire_input, fallback = _parse_tool_arguments(f['arguments'])
         call = {'id': tc['id'], 'name': f['name'], 'input': wire_input}
-        if for_comparison and unparsed is not None:
+        if for_comparison and fallback is not None:
             # Keep provenance outside input, where a valid object could imitate it.
-            call['unparsed_arguments'] = unparsed
+            call['argument_fallback'] = fallback
         calls.append(call)
     return {'content': (message.get('content') or '').strip(), 'tool_calls': calls}
 
@@ -310,7 +315,7 @@ def _normalize_history_tool_ids(frames):
             block[field] = mapping[tool_id]
 
 
-def prepare_history(messages, names=None, *, unparsed_by_frame=None):
+def prepare_history(messages, names=None, *, fallbacks_by_frame=None):
     system, frames = [], []
     for message in messages:
         role = message.get('role')
@@ -324,8 +329,8 @@ def prepare_history(messages, names=None, *, unparsed_by_frame=None):
         if role == 'assistant':
             projected = projection(message, for_comparison=True)
             calls = projected['tool_calls']
-            unparsed = [(i, call['unparsed_arguments']) for i, call in enumerate(calls)
-                        if 'unparsed_arguments' in call]
+            fallbacks = [(i, call['argument_fallback']) for i, call in enumerate(calls)
+                         if 'argument_fallback' in call]
             details = message.get('reasoning_details') or []
             carriers = [d for d in details if isinstance(d, dict) and d.get('type') == CARRIER]
             if carriers:
@@ -333,7 +338,7 @@ def prepare_history(messages, names=None, *, unparsed_by_frame=None):
                     raise RequestRejected('Unsupported native assistant carrier version')
                 carrier = carriers[0]
                 expected = {**carrier['projection'], 'content': carrier['projection']['content'].strip()}
-                if not unparsed and projected == expected:
+                if not fallbacks and projected == expected:
                     for native in carrier['messages']:
                         native = copy.deepcopy(native)
                         # Native sizes its local "Prompt is too long" gate from the newest assistant
@@ -346,8 +351,8 @@ def prepare_history(messages, names=None, *, unparsed_by_frame=None):
                 # Host compaction/hooks own visible history. Never restore stale
                 # pre-edit blocks or attach their signatures to rewritten content.
             blocks = content_blocks(message.get('content'))
-            if unparsed_by_frame is not None and unparsed:
-                unparsed_by_frame[len(frames)] = unparsed
+            if fallbacks_by_frame is not None and fallbacks:
+                fallbacks_by_frame[len(frames)] = fallbacks
             for call in calls:
                 # Inverse of the result mapping: a call outside the inventory (#39) replays as the model named it.
                 name = call['name']
@@ -597,7 +602,7 @@ def replay_history(frames, send, receive, names=None, session=False, exited=None
                     break
 
 
-def drop_open_turn_thinking(frames, turn=None, *, unparsed_by_frame=None):
+def drop_open_turn_thinking(frames, turn=None, *, fallbacks_by_frame=None):
     """Frames whose last turn is still open (they end in tool results after the turn's newest user message), with
     the thinking blocks of that open turn's assistant frames removed; an assistant frame left empty is dropped.
     Earlier, closed turns are untouched. With ``turn`` (the record an earlier drop returned), the same frames are
@@ -613,8 +618,8 @@ def drop_open_turn_thinking(frames, turn=None, *, unparsed_by_frame=None):
             not (isinstance(b, dict) and b.get('type') == 'tool_result') for b in frame['message']['content'])
 
     def digest(rows):
-        unparsed = {i: calls for i, calls in (unparsed_by_frame or {}).items() if i < len(rows)}
-        payload = {'frames': rows, 'unparsed_arguments': unparsed} if unparsed else rows
+        fallbacks = {i: calls for i, calls in (fallbacks_by_frame or {}).items() if i < len(rows)}
+        payload = {'frames': rows, 'argument_fallbacks': fallbacks} if fallbacks else rows
         return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode('utf-8', 'surrogatepass')).hexdigest()
     if turn is None:
         start = next((i for i in range(len(frames) - 1, -1, -1) if opens_turn(frames[i])), None)
@@ -1232,10 +1237,10 @@ class Client:
     def _create(self, request=None, **kwargs):
         # Register before preparing, so a cancel during a slow history build reaches this call.
         request = request or self._register()
-        unparsed_by_frame = {}
+        fallbacks_by_frame = {}
         try:
             body, manifest, names = request_body(kwargs)
-            system, frames = prepare_history(kwargs.get('messages', []), names, unparsed_by_frame=unparsed_by_frame)
+            system, frames = prepare_history(kwargs.get('messages', []), names, fallbacks_by_frame=fallbacks_by_frame)
             if kwargs.get('tools') and claude_guidance_enabled():
                 system = with_guidance(system)
             if not isinstance(kwargs.get('model'), str) or not kwargs['model']:
@@ -1254,7 +1259,7 @@ class Client:
                 # Hermes' relay and posts prefix, whole and tail as separate messages.
                 interim_agent = None
             run = self._run_session(request, kwargs, body, manifest, names, system, frames, interim_agent,
-                                    unparsed_by_frame=unparsed_by_frame)
+                                    fallbacks_by_frame=fallbacks_by_frame)
         else:
             run = self._run(request, kwargs, body, manifest, names, system, frames)
         stream = Stream(run, request)
@@ -1581,7 +1586,7 @@ class Client:
                 with self._lock:
                     self._requests.discard(request)
 
-    def _run_session(self, request, kwargs, body, manifest, names, system, frames, interim_agent=None, *, unparsed_by_frame=None):
+    def _run_session(self, request, kwargs, body, manifest, names, system, frames, interim_agent=None, *, fallbacks_by_frame=None):
         """One Hermes step on a live native session; any mismatch rebuilds it from the full history."""
         hermes_names = {native: hermes for hermes, native in names.items()}
         started = time.monotonic()
@@ -1652,7 +1657,7 @@ class Client:
                     session.deliver(results)
             else:
                 self._session_spawn(session, request, kwargs, body, manifest, names, system, frames, timeout, env, resolved,
-                                    upstream, unparsed_by_frame=unparsed_by_frame)
+                                    upstream, fallbacks_by_frame=fallbacks_by_frame)
             emitted, native_error, native_error_code, final = '', None, None, None
             rate_limit = None
             handed, opener_attempted, stopped = None, False, False
@@ -1894,7 +1899,7 @@ class Client:
                 self._requests.discard(request)
 
     def _session_spawn(self, session, request, kwargs, body, manifest, names, system, frames, timeout, env, resolved, upstream,
-                       *, unparsed_by_frame=None):
+                       *, fallbacks_by_frame=None):
         # MCP replies enter a kept-alive native as text-block lists. Replaying
         # Hermes' scalar tool results must use that same cache-prefix shape.
         session_id = conversation_session_id(system, frames)
@@ -1909,10 +1914,10 @@ class Client:
         if drop_open_turn_thinking_enabled():
             handed = getattr(session, 'drop_handed', None)
             if getattr(session, 'spawn_how', None) == 'cold':
-                frames, dropped, session.drop_turn = drop_open_turn_thinking(frames, unparsed_by_frame=unparsed_by_frame)
+                frames, dropped, session.drop_turn = drop_open_turn_thinking(frames, fallbacks_by_frame=fallbacks_by_frame)
                 session.open_turn_drop = str(dropped)
             elif handed is not None:
-                frames, dropped, session.drop_turn = drop_open_turn_thinking(frames, handed, unparsed_by_frame=unparsed_by_frame)
+                frames, dropped, session.drop_turn = drop_open_turn_thinking(frames, handed, fallbacks_by_frame=fallbacks_by_frame)
                 session.open_turn_drop = f'again:{dropped}'
         root = Path(tempfile.mkdtemp(prefix='claude-directsdk-session-'))
         session.root, session.manifest = root, manifest

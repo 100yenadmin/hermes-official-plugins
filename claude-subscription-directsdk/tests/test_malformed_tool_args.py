@@ -79,10 +79,11 @@ def test_prepare_history_treats_corrupted_carrier_arguments_as_mismatch_and_caps
     [
         ('{"value":"' + "x" * 2000 + "A", '{"value":"' + "x" * 2000 + "B"),
         ('{"value":', json.dumps({"_unparsed_arguments": '{"value":'})),
+        (json.dumps("x" * 2000 + "A"), json.dumps("x" * 2000 + "B")),
     ],
-    ids=["same-bounded-prefix", "parsed-fallback-lookalike"],
+    ids=["same-bounded-prefix", "parsed-fallback-lookalike", "non-object-bounded-prefix"],
 )
-def test_malformed_arguments_are_distinct_for_session_comparisons(first_args, second_args):
+def test_degraded_arguments_are_distinct_for_session_comparisons(first_args, second_args):
     def history(args):
         return [
             {"role": "user", "content": "run probe"},
@@ -95,14 +96,27 @@ def test_malformed_arguments_are_distinct_for_session_comparisons(first_args, se
     first, second = history(first_args), history(second_args)
     assert directsdk._message_key(first[1]) != directsdk._message_key(second[1])
 
-    first_unparsed, second_unparsed = {}, {}
-    _, first_frames = directsdk.prepare_history(first, unparsed_by_frame=first_unparsed)
-    _, second_frames = directsdk.prepare_history(second, unparsed_by_frame=second_unparsed)
+    first_fallbacks, second_fallbacks = {}, {}
+    _, first_frames = directsdk.prepare_history(first, fallbacks_by_frame=first_fallbacks)
+    _, second_frames = directsdk.prepare_history(second, fallbacks_by_frame=second_fallbacks)
     assert first_frames == second_frames
     for frames in (first_frames, second_frames):
         frames[1]["message"]["content"].insert(0, {"type": "thinking", "thinking": "fixture"})
-    _, dropped, turn = directsdk.drop_open_turn_thinking(first_frames, unparsed_by_frame=first_unparsed)
+    _, dropped, turn = directsdk.drop_open_turn_thinking(first_frames, fallbacks_by_frame=first_fallbacks)
     assert dropped == 1
     assert directsdk.drop_open_turn_thinking(
-        second_frames, turn, unparsed_by_frame=second_unparsed,
+        second_frames, turn, fallbacks_by_frame=second_fallbacks,
     ) == (second_frames, 0, None)
+
+
+def test_prepare_history_wraps_json_that_is_not_an_object():
+    # A tool_use input must be an object; a list or scalar would be refused upstream on every retry.
+    for raw in ('[1, 2]', '"text"', 'null'):
+        messages = [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call_3", "type": "function", "function": {"name": "probe", "arguments": raw}}]},
+            {"role": "tool", "tool_call_id": "call_3", "content": "ok"},
+        ]
+        _system, frames = directsdk.prepare_history(messages)
+        assert frames[1]["message"]["content"][0]["input"] == {"_unparsed_arguments": raw}
