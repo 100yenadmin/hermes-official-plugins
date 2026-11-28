@@ -148,7 +148,7 @@ def query():
                 partial[event['index']] = partial.get(event['index'], '') + event['delta']['partial_json']
             elif event['type'] == 'content_block_stop' and event['index'] in partial:
                 try:
-                    message['content'][event['index']]['input'] = json.loads(partial.pop(event['index']) or '{}')
+                    message['content'][event['index']]['input'] = json.loads(partial.pop(event['index']) or '{}', strict=False)
                 except ValueError:
                     cut.add(event['index'])  # A call cut off mid-argument (max_tokens): kept in the transcript, never run.
             elif event['type'] == 'message_delta':
@@ -1821,6 +1821,41 @@ def test_a_session_step_streams_its_tool_calls_as_written(rig):
     assert not chunks[-1].choices[0].delta.tool_calls and chunks[-1].choices[0].finish_reason == 'tool_calls'
     (call,) = chunks[-1]._response.choices[0].message.tool_calls
     assert call.id == 'toolu_s' and json.loads(call.function.arguments) == {'key': 'a'}
+
+
+@pytest.mark.parametrize(('captured_literal', 'replayed_literal'), [(True, False), (False, True), (False, False)],
+                         ids=['literal-to-escaped', 'escaped-to-literal', 'escaped-unchanged'])
+def test_session_delivers_control_chars_without_reusing_the_other_variant(rig, captured_literal, replayed_literal):
+    args = {'key': 'a\tb'}
+    escaped = json.dumps(args)
+    literal = escaped.replace(r'\t', '\t')
+    payload = sse('m1', [{'type': 'tool_use', 'id': 'toolu_tab', 'name': 'mcp__hermes__probe', 'input': args}], 'tool_use')
+    if captured_literal:
+        payload = payload.replace(json.dumps(escaped).encode(), json.dumps(literal).encode())
+    rig.upstream.reply = lambda n, body: payload
+
+    messages = [{'role': 'user', 'content': 'probe it'}]
+    client = rig.client()
+    client.env['FAKE_TOOL_STREAM'] = '1'
+    chunks = list(client.create(model='sonnet', messages=messages, tools=TOOLS, stream=True))
+    rig.upstream.reply = None
+    first = chunks[-1]._response
+    assert first.choices[0].finish_reason == 'tool_calls'
+    (call,) = first.choices[0].message.tool_calls
+    assert (call.id, call.function.name, json.loads(call.function.arguments)) == ('toolu_tab', 'probe', args)
+    streamed = ''.join(tc.function.arguments or '' for chunk in chunks for tc in chunk.choices[0].delta.tool_calls or [])
+    assert streamed == (literal if captured_literal else escaped)
+    assert json.loads(streamed, strict=False) == args
+    assert bool(directsdk._session_pool) is not captured_literal
+
+    history = as_history(first)
+    if replayed_literal:
+        history['tool_calls'][0]['function']['arguments'] = literal
+    messages += [history, {'role': 'tool', 'tool_call_id': call.id, 'content': 'ok'}]
+    second = step(rig.client(), messages)
+    assert second.choices[0].message.content == 'got ok'
+    assert (second.usage.native_admission.session == 'reused') == (not captured_literal and not replayed_literal)
+    assert len(rig.spawned()) == (1 if not captured_literal and not replayed_literal else 2)
 
 
 def test_session_steps_take_no_concurrency_slot(rig, monkeypatch):

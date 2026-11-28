@@ -1178,6 +1178,7 @@ class Capture:
         self.decoder = codecs.getincrementaldecoder('utf-8')()
         self.arguments = {}
         self.unparsed = []
+        self.lenient_tool_input = False
         # (id, native name, raw arguments) of each call whose streamed arguments did not parse.
         self.unparsed_calls = []
 
@@ -1225,7 +1226,14 @@ class Capture:
             # A no-argument tool call streams one input_json_delta with an empty partial_json.
             raw = self.arguments.pop(index)
             try:
-                self.message['content'][index]['input'] = json.loads(raw) if raw.strip() else {}
+                try:
+                    parsed = json.loads(raw) if raw.strip() else {}
+                except json.JSONDecodeError:
+                    # Raw tabs or newlines inside strings can occur in complete calls (#538). Keep the
+                    # call for delivery, but don't publish a session whose history needed lenient parsing.
+                    parsed = json.loads(raw, strict=False)
+                    self.lenient_tool_input = True
+                self.message['content'][index]['input'] = parsed
             except ValueError:
                 # Streamed tool input is not validated (``eager_input_streaming``): a reply cut at max_tokens ends
                 # mid-argument, and the API can stream invalid JSON. Dropped from native's turn at message_stop; the

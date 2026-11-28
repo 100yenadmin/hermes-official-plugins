@@ -1776,6 +1776,8 @@ class Client:
             # The relay dropped a call cut off mid-argument (finish length), but native's transcript keeps it, where it
             # would reach the API with no tool_result: answer, then replay Hermes' history next step.
             poisoned = poisoned or bool(admission.capture.unparsed)
+            lenient = admission.capture.lenient_tool_input
+            poisoned = poisoned or lenient
             # A name outside the inventory or a bare offered name (#39, #62) is not parked on the hermes MCP server,
             # so the session cannot continue.
             calls, offered = tool_calls(assistant['content'], hermes_names)
@@ -1787,7 +1789,8 @@ class Client:
             unparsed = [] if refused else admission.capture.unparsed_calls
             for call_id, native_name, raw in unparsed:
                 calls.append({'id': call_id, 'type': 'function', 'function': {'name': offered_tool_name(native_name or '', hermes_names)[1], 'arguments': raw}})
-            if unparsed and assistant.get('stop_reason') != 'max_tokens':
+            # Keep the session's buffered retry for input that failed strict parsing.
+            if (unparsed or (lenient and not refused)) and assistant.get('stop_reason') != 'max_tokens':
                 _buffer_tool_input(conversation_session_id(system, frames))
             # Calls from a turn that stopped for another reason (max_tokens): native's handling of a cut turn is its
             # own, so answer, then replay next step.
@@ -1796,7 +1799,7 @@ class Client:
             why = '+'.join(word for word, hit in (
                 ('refusal', refused), ('denied', admission.denied),
                 ('native-error', native_error or (final is not None and (final.get('is_error') or final.get('subtype') != 'success'))),
-                ('unparsed', admission.capture.unparsed), ('not-offered', not offered),
+                ('unparsed', admission.capture.unparsed), ('lenient-tool-input', lenient), ('not-offered', not offered),
                 ('stop-mismatch', calls and assistant.get('stop_reason') != 'tool_use')) if hit)
             usage = assistant['usage']
             # Native reports cost only per whole native turn; a step has no list-price figure of its own.
