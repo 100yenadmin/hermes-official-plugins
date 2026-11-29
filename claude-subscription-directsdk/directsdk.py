@@ -33,7 +33,8 @@ try:
     from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
     from .process_tree import kill_process_tree, own_process_group, unreaped
     from .directsdk_setup import (
-        ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, _resolve as resolve_claude, apply_config_dir, apply_profile_credential,
+        ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, PLUGIN_ID, _resolve as resolve_claude,
+        apply_config_dir, apply_pool_login, apply_profile_credential, pool_login,
         apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, max_concurrent, observe_rate_limit,
         reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
     from .directsdk_setup import session_mode_enabled, session_pool, claude_guidance_enabled, settle_answers_enabled, early_opener_enabled, drop_open_turn_thinking_enabled, rebuild_boundary_mark_enabled, QUIET_TRAFFIC
@@ -43,7 +44,8 @@ except ImportError:
     from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
     from process_tree import kill_process_tree, own_process_group, unreaped
     from directsdk_setup import (
-        ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, _resolve as resolve_claude, apply_config_dir, apply_profile_credential,
+        ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, PLUGIN_ID, _resolve as resolve_claude,
+        apply_config_dir, apply_pool_login, apply_profile_credential, pool_login,
         apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, max_concurrent, observe_rate_limit,
         reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
     from directsdk_setup import session_mode_enabled, session_pool, claude_guidance_enabled, settle_answers_enabled, early_opener_enabled, drop_open_turn_thinking_enabled, rebuild_boundary_mark_enabled, QUIET_TRAFFIC
@@ -1241,7 +1243,10 @@ class Client:
     HERMES_SKIP_TRANSPORT_WRAP = True
     HERMES_SKIP_ASYNC_WRAP = True
 
-    def __init__(self, command=None, args=None, env=None, timeout=180, **_):
+    def __init__(self, command=None, args=None, env=None, timeout=180, api_key=None, **_):
+        # The pooled Claude login core selected (`hermes auth add`), or None for the profile's single login. Core
+        # rebuilds this client with the next row after a usage limit, so one client keeps one login.
+        self._login = pool_login(api_key)
         # Hermes snapshots routing metadata from client-shaped objects; this is not a credential.
         self.api_key = 'external-process'
         self.base_url = 'process://claude-subscription-directsdk-experimental'
@@ -1372,7 +1377,7 @@ class Client:
         finally:
             stream.close()
 
-    def _native_env(self, cache_ttl=None):
+    def _native_env(self, cache_ttl=None, *, pooled_login=None):
         """The child env for one native spawn (per-call request or session step), with main's per-request steps.
         Returns ``(env, resolved, upstream, billed)``: ``billed`` is the env with its login applied and before the
         quiet-traffic flags, which ``check_extra_usage`` asks about. ``cache_ttl`` is the request's hermes_cache_ttl."""
@@ -1390,7 +1395,9 @@ class Client:
         if resolved is None:
             raise ClaudeCodeMissing(INSTALL_HINT)
         apply_config_dir(env)
-        if self.env is None:
+        if pooled_login is not None:
+            apply_pool_login(env, pooled_login)
+        elif self.env is None:
             # The serving profile's own token, or none when its claude_config_dir picks the login.
             apply_profile_credential(env)
         # A refresh lock an earlier native left mid-refresh would fail this request (claude-code#95236).
@@ -1447,7 +1454,7 @@ class Client:
                     (root / 'tools.json').write_text(json.dumps(manifest), encoding='utf-8')
                     (root / 'inert_mcp.py').write_text(INERT_MCP, encoding='utf-8')
                     mcp = {'mcpServers': {'hermes': {'command': sys.executable, 'args': [str(root / 'inert_mcp.py'), str(root / 'tools.json')]}}}
-                env, resolved, upstream, billed = self._native_env(kwargs.get('hermes_cache_ttl'))
+                env, resolved, upstream, billed = self._native_env(kwargs.get('hermes_cache_ttl'), pooled_login=self._login)
                 # Wait for a free slot (#329), then check extra usage: calls that ran meanwhile may have crossed the limit.
                 slot = yield from concurrency.acquire(max_concurrent(), request.cancelled, timeout,
                                                       lambda: self._chunk(kwargs['model'], {}))
@@ -1696,9 +1703,24 @@ class Client:
             raise ValueError('timeout must be positive seconds')
         messages = [m for m in kwargs['messages'] if m.get('role') not in ('system', 'developer')]
         keys = [_message_key(m) for m in messages]
+        identity = [kwargs['model'], _ident_body(body), system]
+        cache_ttl = kwargs.get('hermes_cache_ttl')
+        pooled_login = self._login
+        pool_scope = None
         # Every step re-runs baseline's launch guards; the launch configuration is part of reuse identity.
         try:
-            env, resolved, upstream, billed = self._native_env(kwargs.get('hermes_cache_ttl'))
+            if pooled_login is not None:
+                from hermes_constants import get_hermes_home
+                home = os.path.normcase(os.path.realpath(get_hermes_home()))
+                # Keep profile and request shape separate from the proposed login when finding a live native.
+                pool_scope = hashlib.sha256(json.dumps([home, identity, cache_ttl]).encode('utf-8')).digest()
+                strategy = _credential_pool_strategy()
+                if strategy != 'fill_first':
+                    _session_note(logging.WARNING,
+                                  f'session mode keeps the native launch login with credential pool strategy {strategy}; '
+                                  'session mode needs fill_first to switch pooled logins', key='credential-pool-strategy')
+                    pooled_login = _live_session_login(pool_scope, keys, messages, pooled_login)
+            env, resolved, upstream, billed = self._native_env(cache_ttl, pooled_login=pooled_login)
             # The extra_usage setting refuses each step before anything is billed, as main does per call (#43).
             check_extra_usage(resolved, billed, upstream)
         except BaseException:
@@ -1716,7 +1738,7 @@ class Client:
         # The cache tier native reads at spawn (a delegated child's 5m) is part of reuse identity, so a 5m native never
         # answers a 1h request; it stays out of ``login``, so a child sharing the chat's history forks off it instead
         # of retiring the chat's native as a changed launch.
-        ident = hashlib.sha256(json.dumps([kwargs['model'], _ident_body(body), system, launch, env.get('CLAUDE_CODE_PROMPT_CACHE_TTL')]).encode('utf-8')).hexdigest()
+        ident = hashlib.sha256(json.dumps([*identity, launch, env.get('CLAUDE_CODE_PROMPT_CACHE_TTL')]).encode('utf-8')).hexdigest()
         login = hashlib.sha256(json.dumps(launch).encode('utf-8')).hexdigest()
         first = next((k for k, m in zip(keys, messages) if m.get('role') == 'assistant'), None)
         effort = _step_effort(body)
@@ -1725,6 +1747,7 @@ class Client:
         drop_handed, _parity_handover.drop = getattr(_parity_handover, 'drop', None), None
         if session is None:
             session = NativeSession(ident, first, login)
+            session.pool_scope, session.pooled_login = pool_scope, pooled_login
             session.effort = effort
             session.parity_prev = handed
             session.spawn_how, session.drop_handed = how, drop_handed
@@ -2213,13 +2236,47 @@ def _session_launched(error=None):
                          'every call runs per-call', _session_failures, type(error).__name__)
 
 
-def _session_note(level, message):
+def _session_note(level, message, *, key=None):
     """Log ``message`` once per process."""
+    key = message if key is None else key
     with _session_lock:
-        if message in _session_noted:
+        if key in _session_noted:
             return
-        _session_noted.add(message)
+        _session_noted.add(key)
     _session_log.log(level, message)
+
+
+def _credential_pool_strategy():
+    # Core's public strategy getter folds both unknown values and failed reads into fill_first.
+    # Inspect the same config (including frozen runtime config) so those cases keep the live login.
+    try:
+        from agent.credential_pool import _load_config_safe
+        from hermes_cli.config import FailedConfigRead
+        config = _load_config_safe()
+        if config is None or isinstance(config, FailedConfigRead):
+            return 'unreadable'
+        strategies = config.get('credential_pool_strategies', {})
+        strategy = str(strategies.get(PLUGIN_ID) or 'fill_first').strip().lower()
+    except Exception:
+        return 'unreadable'
+    if strategy in ('fill_first', 'round_robin', 'least_used', 'random'):
+        return strategy
+    return 'unknown'
+
+
+def _live_session_login(scope, keys, messages, proposed):
+    """Use the login of a unique live native for this profile and history before normal checkout."""
+    now = time.monotonic()
+    with _session_lock:
+        matches = []
+        for session in _session_pool:
+            if session.busy or session.pool_scope != scope:
+                continue
+            n = len(session.consumed)
+            if (keys[:n] == session.consumed and _session_expects(session.expect, messages[n:])
+                    and now - session.last_used <= _session_idle_limit(session) and session.alive()):
+                matches.append(session)
+        return matches[0].pooled_login if len(matches) == 1 else proposed
 
 
 def _physical_ram():
@@ -2356,6 +2413,7 @@ def _native_text(content):
 class NativeSession:
     def __init__(self, ident, first, login=None):
         self.ident, self.first, self.login = ident, first, login
+        self.pool_scope = self.pooled_login = None
         self.effort = None  # the effort native was launched at, which it keeps for life (``_ident_body``)
         self.consumed, self.expect = [], None
         self.process = self.admission = self.root = self.pid = None

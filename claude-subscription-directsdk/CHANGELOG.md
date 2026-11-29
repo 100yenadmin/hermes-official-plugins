@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.5.0+session.23] - Unreleased
+
+Session mode follows pooled login changes with `fill_first` and keeps the current native's launch login with rotating strategies.
+
 ## [0.4.0+session.22] - Unreleased
 
 - When Claude refuses a request that would draw paid extra usage, the plugin asks Hermes to fall back only if it can read the active profile's fallback chain, every route in it and in every auxiliary task's `fallback_chain` uses `openai-codex` with no custom `base_url`, and both the session's live main provider and the profile's configured main provider are either this plugin or `openai-codex`. This includes routes from the legacy `fallback_model` setting. Delegated children always keep the veto. With no fallback chain configured, the refusal behaves as before.

@@ -316,8 +316,9 @@ def rig(tmp_path, monkeypatch):
     env = {'PATH': os.defpath, 'HOME': str(tmp_path), 'ANTHROPIC_BASE_URL': f'http://127.0.0.1:{upstream.server.server_port}',
            'CLAUDE_SUBSCRIPTION_DIRECTSDK_SESSION_MODE': '1', 'SPAWNS': str(spawns)}
     clients = []
-    def client(drop=()):
-        clients.append(directsdk.Client(command=[sys.executable, str(native)], env={k: v for k, v in env.items() if k not in drop}, timeout=20))
+    def client(drop=(), *, api_key=None):
+        clients.append(directsdk.Client(command=[sys.executable, str(native)], env={k: v for k, v in env.items() if k not in drop},
+                                        timeout=20, api_key=api_key))
         return clients[-1]
     def spawned():
         return [json.loads(line) for line in spawns.read_text().splitlines()] if spawns.exists() else []
@@ -718,6 +719,58 @@ def test_session_native_uses_active_profiles_config_dir(rig, profile, tmp_path):
     _set_config_dir(selected)
     response = step(rig.client(), [{'role': 'user', 'content': 'hello'}])
     assert response.usage.model_dump()['native_admission']['session'] == 'cold'
+    assert [child['config_dir'] for child in rig.spawned()] == [selected]
+
+
+@pytest.mark.parametrize('strategy', ['fill_first', 'round_robin', 'future_strategy', None])
+def test_session_pool_login_follows_only_fill_first(rig, tmp_path, monkeypatch, caplog, strategy):
+    from agent import credential_pool
+
+    config = {'credential_pool_strategies': {directsdk.PLUGIN_ID: strategy}} if strategy is not None else None
+    monkeypatch.setattr(credential_pool, '_load_config_safe', lambda: config)
+    home, work = (str(tmp_path / label) for label in ('home-login', 'work-login'))
+
+    def turn(messages, path):
+        response = step(rig.client(api_key='claude-config-dir:' + path), messages)
+        messages.extend([as_history(response), {'role': 'user', 'content': 'next'}])
+        return (response.usage.model_dump()['native_admission']['session'],
+                directsdk._session_pool[0].login)
+
+    messages = [{'role': 'user', 'content': 'hello'}]
+    cold, launch_login = turn(messages, home)
+    assert cold == 'cold'
+    assert turn(messages, home) == ('reused', launch_login)
+    after_change, current_login = turn(messages, work)
+    if strategy == 'fill_first':
+        assert after_change == 'rebuild:ident' and current_login != launch_login
+        assert [child['config_dir'] for child in rig.spawned()] == [home, work]
+        assert turn(messages, work) == ('reused', current_login)
+    else:
+        assert (after_change, current_login) == ('reused', launch_login)
+        assert [child['config_dir'] for child in rig.spawned()] == [home]
+        # The warning is process-wide, even if another strategy is read later.
+        config = {'credential_pool_strategies': {directsdk.PLUGIN_ID: 'random'}}
+        assert turn(messages, work) == ('reused', launch_login)
+    warnings = [record.message for record in caplog.records if 'needs fill_first to switch pooled logins' in record.message]
+    assert len(warnings) == (0 if strategy == 'fill_first' else 1)
+    if warnings:
+        assert {'round_robin': 'round_robin', 'future_strategy': 'unknown', None: 'unreadable'}[strategy] in warnings[0]
+
+
+def test_client_without_a_pool_row_keeps_the_profile_login(rig, profile, tmp_path, monkeypatch):
+    import directsdk_setup
+    from test_directsdk_config_dir import _set_config_dir
+
+    def implicit_pool_lookup():
+        pytest.fail('a native with no supplied pool row must keep the profile login')
+
+    monkeypatch.setattr(directsdk_setup, 'current_pool_login', implicit_pool_lookup)
+    selected = str(tmp_path / 'profile-login')
+    _set_config_dir(selected)
+    messages = [{'role': 'user', 'content': 'hello'}]
+    first = step(rig.client(), messages)
+    messages += [as_history(first), {'role': 'user', 'content': 'next'}]
+    assert step(rig.client(), messages).usage.model_dump()['native_admission']['session'] == 'reused'
     assert [child['config_dir'] for child in rig.spawned()] == [selected]
 
 
