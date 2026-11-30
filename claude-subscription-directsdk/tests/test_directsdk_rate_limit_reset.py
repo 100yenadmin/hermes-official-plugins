@@ -105,7 +105,12 @@ def test_a_used_up_plan_window_moves_a_pooled_login_on_its_first_429(profile, tm
     # Core's pool rotates on the FIRST 429 only when the error names a spent plan window; otherwise it retries the
     # used-up login once (one more request to it, plus a backoff) and, with agent.api_max_retries: 1, never rotates.
     from agent.agent_runtime_helpers import extract_api_error_context
-    from agent.credential_pool_model_cooldowns import account_window_spent, usage_allowance_spent
+    try:
+        from agent.credential_pool_model_cooldowns import account_window_spent, usage_allowance_spent
+    except ImportError as exc:
+        if exc.name != 'agent.credential_pool_model_cooldowns':
+            raise
+        pytest.skip('Hermes core lacks the first-429 pool classifiers (account_window_spent and usage_allowance_spent)')
 
     context = extract_api_error_context(_rejected_through_relay(tmp_path, _window(int(time.time()) + 3600)))
     assert usage_allowance_spent(context) and account_window_spent(context)

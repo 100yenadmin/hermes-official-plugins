@@ -1233,9 +1233,9 @@ def test_cancelled_session_failure_never_falls_back(rig, tmp_path, monkeypatch, 
     caplog.set_level('INFO', logger=directsdk.__name__)
     client = no_session_client(rig, tmp_path)
     spawn = directsdk.Client._session_spawn
-    def cancelling(self, *args):
+    def cancelling(self, *args, fallbacks_by_frame=None):
         try:
-            spawn(self, *args)
+            spawn(self, *args, fallbacks_by_frame=fallbacks_by_frame)
         finally:
             self.cancel()
     monkeypatch.setattr(directsdk.Client, '_session_spawn', cancelling)
