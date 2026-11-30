@@ -7,6 +7,8 @@ from conftest import PLUGIN_NAME
 CODEX = {'provider': 'openai-codex', 'model': 'gpt-6.1-sol'}
 ANTHROPIC = {'provider': 'anthropic', 'model': 'claude-opus-5-5'}
 OPENROUTER_AUX_ROUTE = {'provider': 'openrouter'}
+PLUGIN_MAIN_MODEL = {'provider': PLUGIN_NAME}
+CODEX_FALLBACK_CONFIG = {'model': PLUGIN_MAIN_MODEL, 'fallback_providers': [CODEX]}
 
 
 @pytest.fixture(params=['extra-usage-blocked', 'upstream-400'])
@@ -44,6 +46,8 @@ def config_module(monkeypatch):
     pytest.param(None, False, id='non-mapping-config'),
 ])
 def test_plan_limit_fallback_chain(profile, config_module, monkeypatch, plan_limit_error, config, should_fallback):
+    if config is not None:
+        config = {'model': PLUGIN_MAIN_MODEL, **config}
     monkeypatch.setattr(config_module, 'load_config_readonly', lambda: config)
 
     verdict = profile.classify_api_error(plan_limit_error)
@@ -59,10 +63,29 @@ def test_plan_limit_fallback_chain(profile, config_module, monkeypatch, plan_lim
         assert context['display_message'] == str(plan_limit_error)
 
 
+@pytest.mark.parametrize('model_config, should_fallback', [
+    pytest.param({'model': {'provider': 'anthropic', 'default': 'claude-opus-5-5'}},
+                 False, id='anthropic-main'),
+    pytest.param({'model': PLUGIN_MAIN_MODEL}, True, id='plugin-main'),
+    pytest.param({'model': {'provider': 'openai-codex'}}, True, id='codex-main'),
+    pytest.param({'model': {'provider': ' OpenAI-Codex '}}, True, id='normalized-codex-main'),
+    pytest.param({}, False, id='missing-model-block'),
+    pytest.param({'model': 'openai-codex'}, False, id='model-name-only'),
+    pytest.param({'model': {'provider': ' '}}, False, id='blank-main-provider'),
+    pytest.param({'model': {'provider': ['openai-codex']}}, False, id='non-string-main-provider'),
+])
+def test_plan_limit_fallback_main_provider(profile, config_module, monkeypatch, plan_limit_error,
+                                          model_config, should_fallback):
+    config = {'fallback_providers': [CODEX], **model_config}
+    monkeypatch.setattr(config_module, 'load_config_readonly', lambda: config)
+
+    assert profile.classify_api_error(plan_limit_error)['should_fallback'] is should_fallback
+
+
 def test_plan_limit_fallback_reaches_core_classifier(profile, config_module, monkeypatch, plan_limit_error):
     from agent.error_classifier import FailoverReason, classify_api_error
 
-    monkeypatch.setattr(config_module, 'load_config_readonly', lambda: {'fallback_providers': [CODEX]})
+    monkeypatch.setattr(config_module, 'load_config_readonly', lambda: CODEX_FALLBACK_CONFIG)
 
     verdict = classify_api_error(plan_limit_error, provider=PLUGIN_NAME, model='sonnet')
 
@@ -83,7 +106,7 @@ def test_plan_limit_fallback_reaches_core_classifier(profile, config_module, mon
 ])
 def test_plan_limit_fallback_auxiliary_chain(profile, config_module, monkeypatch, plan_limit_error,
                                              task, chain, should_fallback):
-    config = {'fallback_providers': [CODEX], 'auxiliary': {task: {'fallback_chain': chain}}}
+    config = {**CODEX_FALLBACK_CONFIG, 'auxiliary': {task: {'fallback_chain': chain}}}
     monkeypatch.setattr(config_module, 'load_config_readonly', lambda: config)
 
     assert profile.classify_api_error(plan_limit_error)['should_fallback'] is should_fallback
@@ -92,7 +115,7 @@ def test_plan_limit_fallback_auxiliary_chain(profile, config_module, monkeypatch
 def test_plugin_auxiliary_default_vetoes_plan_limit_fallback(profile, config_module, monkeypatch, plan_limit_error):
     from hermes_cli import plugins
 
-    monkeypatch.setattr(config_module, 'load_config_readonly', lambda: {'fallback_providers': [CODEX]})
+    monkeypatch.setattr(config_module, 'load_config_readonly', lambda: CODEX_FALLBACK_CONFIG)
     monkeypatch.setattr(plugins, 'get_plugin_auxiliary_tasks', lambda: [
         {'key': 'x', 'defaults': {'fallback_chain': [OPENROUTER_AUX_ROUTE]}},
     ])
@@ -103,7 +126,7 @@ def test_plugin_auxiliary_default_vetoes_plan_limit_fallback(profile, config_mod
 def test_session_auxiliary_scope_vetoes_plan_limit_fallback(profile, config_module, monkeypatch, plan_limit_error):
     from agent.auxiliary_task_config import session_auxiliary_scope
 
-    monkeypatch.setattr(config_module, 'load_config_readonly', lambda: {'fallback_providers': [CODEX]})
+    monkeypatch.setattr(config_module, 'load_config_readonly', lambda: CODEX_FALLBACK_CONFIG)
 
     with session_auxiliary_scope({'session_only': {'fallback_chain': [OPENROUTER_AUX_ROUTE]}}):
         assert profile.classify_api_error(plan_limit_error)['should_fallback'] is False
@@ -113,7 +136,7 @@ def test_auxiliary_chain_veto_reaches_core_classifier(profile, config_module, mo
     from agent.error_classifier import classify_api_error
 
     config = {
-        'fallback_providers': [CODEX],
+        **CODEX_FALLBACK_CONFIG,
         'auxiliary': {'compression': {'fallback_chain': [OPENROUTER_AUX_ROUTE]}},
     }
     monkeypatch.setattr(config_module, 'load_config_readonly', lambda: config)
@@ -136,14 +159,14 @@ def test_unreadable_config_vetoes_plan_limit_fallback(profile, config_module, mo
 def test_delegated_context_vetoes_plan_limit_fallback(profile, config_module, monkeypatch, plan_limit_error):
     from agent.delegation_context import delegated_child_context
 
-    monkeypatch.setattr(config_module, 'load_config_readonly', lambda: {'fallback_providers': [CODEX]})
+    monkeypatch.setattr(config_module, 'load_config_readonly', lambda: CODEX_FALLBACK_CONFIG)
 
     with delegated_child_context():
         assert profile.classify_api_error(plan_limit_error)['should_fallback'] is False
 
 
 def test_delegated_environment_vetoes_plan_limit_fallback(profile, config_module, monkeypatch, plan_limit_error):
-    monkeypatch.setattr(config_module, 'load_config_readonly', lambda: {'fallback_providers': [CODEX]})
+    monkeypatch.setattr(config_module, 'load_config_readonly', lambda: CODEX_FALLBACK_CONFIG)
     monkeypatch.setenv('HERMES_DELEGATED_CHILD_CONTEXT', '1')
 
     assert profile.classify_api_error(plan_limit_error)['should_fallback'] is False

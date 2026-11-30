@@ -206,7 +206,7 @@ FLAT_PAID_FALLBACK_PROVIDERS = frozenset({'openai-codex'})
 
 
 def _flat_paid_fallback_only():
-    """Check every route in the effective main and auxiliary fallback chains."""
+    """Require flat-paid fallback chains and this plugin or openai-codex as the profile's main provider."""
     try:
         # A delegated child can have a scoped chain that this hook cannot see.
         if os.environ.get('HERMES_DELEGATED_CHILD_CONTEXT'):
@@ -273,14 +273,23 @@ def _flat_paid_fallback_only():
             for entry in auxiliary_chain:
                 if not isinstance(entry, dict) or not is_flat_paid(entry):
                     return False
+
+        # A pinned auxiliary task can fall back to the main model. A bare model name supplies no provider.
+        model_config = config.get('model')
+        main_provider = model_config.get('provider') if isinstance(model_config, Mapping) else None
+        if not isinstance(main_provider, str) or not main_provider.strip():
+            return False
+        main_provider = normalize_provider(main_provider.strip())
+        if main_provider != profile.name and main_provider not in FLAT_PAID_FALLBACK_PROVIDERS:
+            return False
     except Exception:
         return False
     return True
 
 
 def _plan_limit(message):
-    # Lift the fallback veto only when every chain uses flat-paid routes. Keep the plan-limit context
-    # so core can show the refusal message verbatim.
+    # Lift the fallback veto only for flat-paid chains and an allowed main provider. Keep the
+    # plan-limit context so core can show the refusal message verbatim.
     return {'reason': 'billing', 'retryable': False, 'should_fallback': _flat_paid_fallback_only(),
             'error_context': {'usage_window': True, 'display_message': message}}
 
