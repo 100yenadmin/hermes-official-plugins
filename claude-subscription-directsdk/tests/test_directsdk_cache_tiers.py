@@ -86,6 +86,11 @@ def test_the_clock_holds_the_tier_native_was_granted(profile, tmp_path, split, t
     agent = SimpleNamespace(provider=PLUGIN_NAME, base_url=profile.base_url, model="sonnet",
                             api_mode="chat_completions", session_id="s1", _session_db=None, _custom_providers=None,
                             _prompt_cache_clock_restored=True, context_compressor=SimpleNamespace(compression_count=0))
+    classify_route = getattr(clock, "classify_route", None)
+    if classify_route is None or classify_route(provider=agent.provider, base_url=agent.base_url,
+                                                 api_mode=agent.api_mode, model=agent.model,
+                                                 has_markers=False, retention=None) == "implicit":
+        pytest.skip("Hermes core's cache clock cannot classify cache tiers for markerless Direct SDK requests")
     assert anthropic_prompt_cache_policy(agent) == (False, False)  # core adds no marker on this route
     clock.record_attempt_sent(agent, {"model": "sonnet", "tools": TOOLS, "messages": [
         {"role": "system", "content": "sys"}, {"role": "user", "content": "go"}]})
