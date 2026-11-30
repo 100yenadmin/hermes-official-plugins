@@ -29,6 +29,11 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 try:
+    from .process_tree import no_window_kwargs
+except ImportError:
+    from process_tree import no_window_kwargs
+
+try:
     from . import extra_usage
     from .admission import Admission
     from .model_catalog import MODEL_METADATA, PICKER_ROUTES, native_model
@@ -91,7 +96,7 @@ def _cli_version(exe, env):
     if key not in _cli_versions:
         try:
             out = subprocess.run([exe, "--version"], capture_output=True, text=True, encoding="utf-8",
-                                 errors="replace", timeout=5, env=env).stdout
+                                 errors="replace", timeout=5, env=env, **no_window_kwargs()).stdout
         except (OSError, subprocess.SubprocessError):
             return None  # not cached: a transient failure is asked again next time
         match = re.search(r"(\d+)\.(\d+)\.(\d+)", out or "")
@@ -124,13 +129,13 @@ def _resolve(command, env):
 # The plugin's settings live at plugins.entries.<manifest name>.settings in the active profile's
 # config.yaml (plugin.yaml `config_schema`; Desktop → Capabilities → Plugins, or `hermes config set`).
 PLUGIN_ID = "claude-subscription-directsdk-experimental"
+POOL_OUT_HINT = (f"Every Claude login in this profile's pool is rate-limited or signed out (`hermes auth list "
+                 f"{PLUGIN_ID}`), and Hermes does not fall back to another account.")
 TELEMETRY_SETTING = "claude_code_telemetry"
 CONFIG_DIR_SETTING = "claude_config_dir"
-# eva fork: a profile whose login is the one the Hermes process inherited (the shared ~/.claude, or the gateway's
-# token) sets this so its routed tasks (cron fires stamped with its home, Desktop Run now, a restart-safe cron
-# worker) keep that login. Setting claude_config_dir to ~/.claude does not work: Claude Code keys its Keychain
-# login by config directory, so an explicit CLAUDE_CONFIG_DIR=~/.claude finds no login.
-INHERIT_LOGIN_SETTING = "inherit_launch_login"
+# The install owner's switch (#481): on, a served profile with no Claude login of its own is refused instead of
+# using the login the Hermes process inherited (#313). Off by default: one person's profiles share one subscription.
+ISOLATE_LOGINS_SETTING = "isolate_profile_logins"
 SESSION_SETTING = "session_mode"
 SESSION_POOL_SETTING = "session_pool"
 GUIDANCE_SETTING = "claude_guidance"
@@ -167,11 +172,79 @@ BACKEND_SWITCHES = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE
 # is inherited here too. Claude Code would sign in with it and bill API usage instead of the
 # subscription, so no child of this plugin receives one.
 API_CREDENTIAL_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_FOUNDRY_API_KEY")
+# A secret source's bootstrap token (`secrets.onepassword` reads `OP_SERVICE_ACCOUNT_TOKEN`, `secrets.bitwarden`
+# `BWS_ACCESS_TOKEN`) unlocks every other secret in the vault. Core keeps it out of every child it spawns
+# (Tier 1 in `tools/environments/local_env_policy.py`); this plugin builds its child env from `os.environ`
+# itself, so it drops the same names. Claude Code never reads them. The names stay listed for a core
+# without the secret-source registry.
+SECRET_SOURCE_BOOTSTRAP_ENV = ("OP_SERVICE_ACCOUNT_TOKEN", "BWS_ACCESS_TOKEN")
+
+
+def secret_source_bootstrap_env():
+    """Every registered secret source's bootstrap env name, read from core per call like core's own scrub."""
+    names = set(SECRET_SOURCE_BOOTSTRAP_ENV)
+    try:
+        from agent.secret_sources.registry import list_sources
+        names.update(name for source in list_sources() if (name := source.token_env({})))
+    except ImportError:  # an older core without the registry keeps the static names
+        pass
+    return names
 
 
 def drop_api_credentials(env):
-    for key in API_CREDENTIAL_ENV:
+    """Drop, in place, what Claude Code must not inherit from Hermes: API keys and secret-source bootstrap tokens."""
+    for key in (*API_CREDENTIAL_ENV, *secret_source_bootstrap_env()):
         env.pop(key, None)
+    return env
+
+
+_scrub_unavailable_logged = False
+
+
+def scrub_hermes_internal_env(env, keep=()):
+    """Strip the credential names a Hermes subprocess never carries (#514).
+
+    Hermes loads the launch profile's ``.env`` into ``os.environ``, and a multiplexed gateway serves
+    every profile from that one process, so any other credential in it - a custom endpoint's
+    ``key_env``, ``HERMES_CUSTOM_*``/``HERMES_PROVIDER_*`` keys, ``GATEWAY_RELAY_*`` auth, Tier-1
+    infrastructure and other-provider credentials - would reach every child this plugin spawns.
+    The child needs none of it: its login, PATH/HOME, proxy and CA settings and the plugin's own
+    flags all pass. The rules are core's spawn policy (``tools/environments/local_env_policy.py``);
+    on a core without that module the environment passes unchanged. ``keep`` names (case-folded)
+    survive the scrub: the setup probe's ``_first_party`` gate reads the inherited backend
+    overrides off the child, so a probe keeps those and the relay replaces the base URL.
+    An inherited Claude login selector that is also a provider credential fails before profile
+    login selection so scrubbing it cannot silently choose a different account.
+    """
+    try:
+        from tools.environments.local_env_policy import (
+            _ALWAYS_STRIP_FOLDED, _HERMES_PROVIDER_ENV_FORCE_PREFIX, _home_declared_key_env,
+            _is_hermes_internal_secret, _is_provider_env_blocklisted, _registry_adapter_secret_env)
+    except ImportError as error:
+        # These names are core internals, not the plugin API: a core rename must not turn the scrub off unseen.
+        global _scrub_unavailable_logged
+        if not _scrub_unavailable_logged:
+            _scrub_unavailable_logged = True
+            _logger.warning("claude-subscription-directsdk: Hermes' child-env policy is unavailable (%s); Claude Code "
+                            "children inherit Hermes' environment unscrubbed", error)
+        return env
+    kept = frozenset(name.upper() for name in keep)
+    registered = _registry_adapter_secret_env() | _home_declared_key_env()
+    login_names = (*PROFILE_SECRETS, *_CONFIG_DIR_ENV, "HOME")
+    if os.name == "nt":
+        login_names += ("USERPROFILE",)
+    for key in list(env):
+        upper = key.upper()
+        if upper in login_names and upper in registered and env[key]:
+            raise ClaudeCodeLoggedOut(
+                f"Claude Code refuses inherited login because {upper} is also declared as a Hermes provider credential")
+        if upper in kept:
+            continue
+        if (upper in _ALWAYS_STRIP_FOLDED
+                or key.startswith(_HERMES_PROVIDER_ENV_FORCE_PREFIX)
+                or _is_hermes_internal_secret(key)
+                or _is_provider_env_blocklisted(key, registered)):
+            del env[key]
     return env
 
 
@@ -274,19 +347,91 @@ def max_concurrent():
 
 
 def apply_config_dir(env):
-    """Select the active profile's Claude config directory on a child env, in place."""
+    """Select the active profile's Claude config directory on a child env, in place. A directory that is Claude
+    Code's own default (``~/.claude`` under the child's home) is not exported: with ``CLAUDE_CONFIG_DIR`` set,
+    Claude Code looks for its macOS Keychain login under a name derived from the directory, so the default login
+    would read as logged out."""
     override = env.pop("CLAUDE_SUBSCRIPTION_DIRECTSDK_CONFIG_DIR", None)
     setting = _setting(CONFIG_DIR_SETTING)
     config = (setting.strip() if isinstance(setting, str) else "") or override or env.get("CLAUDE_CONFIG_DIR")
     if config:
-        env["CLAUDE_CONFIG_DIR"] = os.path.expanduser(config)
+        _select_config_dir(env, config)
     return env
+
+
+def _select_config_dir(env, config):
+    """Point ``env`` at the login in ``config`` (``~`` expanded), leaving Claude Code's default unexported."""
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    path = os.path.expanduser(config)
+    if os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.path.abspath(_config_dir(env))):
+        env["CLAUDE_CONFIG_DIR"] = path
 
 
 OAUTH_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 # Per-profile secrets a child may carry: the login, and gateway auth headers native sends upstream.
 PROFILE_SECRETS = (OAUTH_TOKEN_ENV, "ANTHROPIC_CUSTOM_HEADERS")
 _CONFIG_DIR_ENV = ("CLAUDE_SUBSCRIPTION_DIRECTSDK_CONFIG_DIR", "CLAUDE_CONFIG_DIR")
+# A Hermes credential-pool row (`hermes auth add`, #441) names one Claude login: a `claude setup-token` token, or
+# this prefix + a config directory logged in with `CLAUDE_CONFIG_DIR=<dir> claude auth login`. Core hands the row
+# the pool is on to every client it builds for this provider as `api_key`; any other value is core's placeholder.
+CONFIG_DIR_KEY_PREFIX = "claude-config-dir:"
+TOKEN_KEY_PREFIX = "sk-ant-"
+
+
+def pool_login(api_key):
+    """``("token", value)`` or ``("config_dir", path)`` for a pooled login, else None (no pool row)."""
+    if not isinstance(api_key, str):
+        return None
+    if api_key.startswith(CONFIG_DIR_KEY_PREFIX) and api_key[len(CONFIG_DIR_KEY_PREFIX):].strip():
+        return "config_dir", api_key[len(CONFIG_DIR_KEY_PREFIX):].strip()
+    return ("token", api_key.strip()) if api_key.strip().startswith(TOKEN_KEY_PREFIX) else None
+
+
+def current_pool_login():
+    """The pooled login this profile's pool is on, for spawns core hands no key (setup probes, ``/usage``).
+    None on a core without the external-process pool seam, or with no pool. A pool whose every login is benched or
+    signed out raises ClaudeCodeLoggedOut: the profile's default login is another account (or none), so a probe
+    there would report someone else's plan."""
+    try:
+        from agent.credential_pool_plugin import external_process_pool_key
+    except ImportError:
+        return None
+    login = pool_login(external_process_pool_key(PLUGIN_ID))
+    if login is None:
+        from agent.credential_pool import load_pool
+        pool = load_pool(PLUGIN_ID)
+        if any(pool_login(entry.access_token) for entry in pool.entries()):
+            back = pool.next_available_at()
+            when = time.strftime(" The next one is back at %H:%M.", time.localtime(back)) if back else ""
+            raise ClaudeCodeLoggedOut(POOL_OUT_HINT + when)
+    return login
+
+
+def apply_pool_login(env, login):
+    """Give a child ``env`` (in place) exactly the pooled ``login``, the way the README's precedence reads: a token row
+    drops every config directory and a directory row drops every token. The row is the profile's own login (pools are
+    per profile), so ``isolate_profile_logins`` has nothing to refuse; gateway headers stay the profile's own only."""
+    kind, value = login
+    env.pop(OAUTH_TOKEN_ENV, None)
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    if kind == "token":
+        env[OAUTH_TOKEN_ENV] = value
+    else:
+        _select_config_dir(env, value)
+    get_secret, routed = _secret_scope()
+    headers = _scoped(get_secret, "ANTHROPIC_CUSTOM_HEADERS") if get_secret else None
+    if headers:
+        env["ANTHROPIC_CUSTOM_HEADERS"] = headers
+    elif routed:
+        env.pop("ANTHROPIC_CUSTOM_HEADERS", None)
+    return env
+
+
+def apply_login(env, login=None):
+    """The child's login: the pooled ``login`` (else the pool's current row) when there is one, else the profile's
+    single login (``apply_profile_credential``)."""
+    login = login or current_pool_login()
+    return apply_pool_login(env, login) if login else apply_profile_credential(env)
 
 
 def _secret_scope():
@@ -304,18 +449,19 @@ def _secret_scope():
 
 
 def _serves_launch_profile():
-    """True when the bound scope is the launch profile's own. Multiplexing makes every task routed, the launch
-    profile's own turns included (a Desktop backend serving several profiles). Core binds that profile's secrets
-    unstamped ("the stamp marks a FOREIGN home": launch_profile_runtime_scope, model_switch), and its login is the
-    process's own, so it keeps it as a single-profile install does. A stamp, even one equal to the process home, is
-    not enough: a cron worker started with HERMES_HOME=<served profile> stamps that profile's scope with its own
-    home, which is then the process home, while ~/.claude still holds the launch profile's login. No scope bound,
-    or a core without these names: False."""
+    """True when the bound scope is the launch profile's own under multiplexing. Multiplexing makes every task
+    routed, the launch profile's own turns included (a Desktop backend serving several profiles). Core binds that
+    profile's secrets unstamped ("the stamp marks a FOREIGN home": launch_profile_runtime_scope, model_switch), and
+    its login is the process's own. A stamp, even one equal to the process home, is not enough: a cron worker
+    started with HERMES_HOME=<served profile> stamps that profile's scope with its own home, which is then the
+    process home, while ~/.claude still holds the launch profile's login. Not multiplexing, no scope bound, inside
+    core's restart-safe cron worker, or a core without these names: False."""
     try:
-        from agent.secret_scope import current_secret_scope, current_secret_scope_home
+        from agent.secret_scope import current_secret_scope, current_secret_scope_home, is_multiplex_active
     except ImportError:
         return False
-    return current_secret_scope() is not None and current_secret_scope_home() is None
+    return (is_multiplex_active() and not _in_cron_worker() and current_secret_scope() is not None
+            and current_secret_scope_home() is None)
 
 
 # Set by core's restart-safe cron worker (cron/scheduler.py) while it runs a job.
@@ -323,9 +469,9 @@ _CRON_WORKER_ENV = "_HERMES_CRON_EXTERNAL_WORKER"
 
 
 def _in_cron_worker():
-    """True inside core's restart-safe cron worker (a managed Linux gateway hands each fire to one). Its process
-    home is the fired profile's whichever gateway started it, so it can't show that the login it inherited is that
-    profile's. Core's worker entry is ``python -m cron.scheduler``; the env marker covers the job itself."""
+    """True inside the process of core's restart-safe cron worker. Its process home is the fired profile's whichever
+    gateway started it, so it can't show that the login it inherited is that profile's. Core's worker entry is
+    ``python -m cron.scheduler``; the env marker covers the job itself."""
     if os.environ.get(_CRON_WORKER_ENV):
         return True
     spec = getattr(sys.modules.get("__main__"), "__spec__", None)
@@ -334,8 +480,9 @@ def _in_cron_worker():
 
 def _scope_is_process_profile():
     """True when the bound scope's profile is the one this process was started for: its stamp, and the home the
-    task reads its config from, name the routing process home (core stamps the launch profile's own in-process cron
-    fire that way). Inside a cron worker, unstamped, unbound, a foreign stamp, or a core without these names: False."""
+    task reads its config from, name the routing process home (core stamps that profile's own tasks that way in a
+    process started for it). Inside a cron worker, unstamped, unbound, a foreign stamp, or a core without these
+    names: False."""
     if _in_cron_worker():
         return False
     try:
@@ -355,6 +502,41 @@ def _scope_is_process_profile():
         return False
 
 
+_unreadable_isolation_homes = set()
+
+
+def isolate_profile_logins():
+    """Whether served profiles must bring their own Claude login: the ``isolate_profile_logins`` setting of the
+    install's default profile or of the profile this process was started for, managed overlay included. Those are
+    the install owner's configs; a served profile's own config never counts, so it can't turn the guard off. Either
+    one on, or one that can't be read (warned once per home), means on. A core without these names: off (it has no
+    multiplexing either)."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        from hermes_constants import (get_default_hermes_root, get_routing_process_hermes_home, hermes_home_key,
+                                      reset_hermes_home_override, set_hermes_home_override)
+    except ImportError:
+        return False
+    homes = {hermes_home_key(home): home for home in (get_default_hermes_root(), get_routing_process_hermes_home())}
+    for key, home in homes.items():
+        token = set_hermes_home_override(home)
+        try:
+            value = load_config_readonly()
+        except (Exception, SystemExit):  # a config backend's ConfigBackendUnavailable is a SystemExit
+            if key not in _unreadable_isolation_homes:
+                _unreadable_isolation_homes.add(key)
+                _logger.warning("claude-subscription-directsdk: could not read %s's config for %s; treating it as on",
+                                home, ISOLATE_LOGINS_SETTING)
+            return True
+        finally:
+            reset_hermes_home_override(token)
+        for segment in ("plugins", "entries", PLUGIN_ID, "settings", ISOLATE_LOGINS_SETTING):
+            value = value.get(segment) if isinstance(value, Mapping) else None
+        if value is True or (isinstance(value, str) and value.strip().lower() in ("true", "1", "yes", "on")):
+            return True
+    return False
+
+
 def _scoped(get_secret, name):
     value = get_secret(name)
     return value.strip() if isinstance(value, str) and value.strip() else None
@@ -363,12 +545,18 @@ def _scoped(get_secret, name):
 class ClaudeCodeLoggedOut(RuntimeError):
     """Claude Code refused before any upstream request because it has no usable login where Hermes runs it."""
     status_code = 401
+    # Core reads the reason from ``body``: a terminal one takes a pooled login out of rotation (`hermes auth list`
+    # shows it signed out) instead of benching it for an hour and failing it again (#37).
+    body = {"type": "invalid_token"}
 
 
-PROFILE_LOGIN_HINT = (f"This profile has no Claude login of its own, and Claude Code would otherwise sign in with the login of "
-                      f"the profile this Hermes process was started for. Give it one: set this profile's {CONFIG_DIR_SETTING} "
-                      f"plugin setting to a logged-in Claude config directory, or put {{0}} (from `claude setup-token`) "
-                      f"in this profile's .env.")
+PROFILE_LOGIN_HINT = (f"This profile has no Claude login of its own, and this Hermes install is set to isolate profile "
+                      f"logins ({ISOLATE_LOGINS_SETTING}), so it may not use the login of the profile this Hermes process "
+                      f"was started for. Give it one: put {{0}} (from `claude setup-token`) in this profile's .env, or set "
+                      f"this profile's {CONFIG_DIR_SETTING} plugin setting to a directory logged in with "
+                      f"`CLAUDE_CONFIG_DIR=<dir> claude auth login`. To let profiles share that login, turn "
+                      f"{ISOLATE_LOGINS_SETTING} off in the install's default profile and the profile Hermes was started for "
+                      f"(and update any managed setting).")
 
 
 def apply_profile_credential(env):
@@ -379,20 +567,16 @@ def apply_profile_credential(env):
     ``os.environ``) is set on the child. A profile served by a process launched for another one never
     inherits that process's token, gateway headers or config directory (#313); a nonempty
     ``claude_config_dir`` setting also drops an inherited token so the selected login is used. A served
-    profile with neither its own token nor its own directory is refused (``ClaudeCodeLoggedOut``): the
-    child would fall back to ``~/.claude`` under the inherited HOME, the launch profile's login. With no
-    scope bound, ``UnscopedSecretError`` propagates: no child starts on a guess. ``os.environ`` is never
-    changed and no value is logged.
+    profile with neither its own token nor its own directory shares the login this process inherited (one person's
+    profiles on one subscription), without the launch profile's gateway headers. When the install owner turns
+    ``isolate_profile_logins`` on, such a profile is refused instead (``ClaudeCodeLoggedOut``), except the profile
+    this process was started for (its unstamped launch turns, or a scope stamped with the process home outside
+    core's restart-safe cron worker), whose inherited login is its own. With no scope bound,
+    ``UnscopedSecretError`` propagates: no child starts on a guess. ``os.environ`` is never changed and no value
+    is logged.
     """
     get_secret, routed = _secret_scope()
-    if routed and _serves_launch_profile():
-        routed = False  # the launch profile's own turn under multiplexing: its own login, as before (eva fork)
-    if routed and _setting(INHERIT_LOGIN_SETTING) is True and _scope_is_process_profile():
-        # eva fork: the served profile's own config says its login is the one this process inherited (~/.claude
-        # or the gateway's token), and this process was started for that profile, so what it inherited is that
-        # login. Read from that profile's config, so another profile never gains it this way; a process started
-        # for another profile (a Desktop backend's Run now of this profile's job) keeps refusing.
-        routed = False
+    inherited = {name: env.get(name) for name in PROFILE_SECRETS}
     for name in PROFILE_SECRETS:
         value = _scoped(get_secret, name) if get_secret else None
         if value:
@@ -409,9 +593,17 @@ def apply_profile_credential(env):
         # apply_config_dir read the launch environment; only this profile's own .env may choose.
         own = next(filter(None, (_scoped(get_secret, name) for name in _CONFIG_DIR_ENV)), None)
         if own:
-            env["CLAUDE_CONFIG_DIR"] = os.path.expanduser(own)
+            _select_config_dir(env, own)
         elif env.get(OAUTH_TOKEN_ENV):
             env.pop("CLAUDE_CONFIG_DIR", None)
+        elif _serves_launch_profile() or _scope_is_process_profile():
+            # The profile this process was started for: what it inherited is its own, as on one profile.
+            env.update({name: value for name, value in inherited.items() if value and not env.get(name)})
+        elif not isolate_profile_logins():
+            # Another profile on the same subscription: it shares the login, never the launch profile's gateway
+            # headers (those are for that profile's own upstream).
+            if inherited[OAUTH_TOKEN_ENV]:
+                env[OAUTH_TOKEN_ENV] = inherited[OAUTH_TOKEN_ENV]
         else:
             raise ClaudeCodeLoggedOut(PROFILE_LOGIN_HINT.format(OAUTH_TOKEN_ENV))
     return env
@@ -430,12 +622,16 @@ def apply_traffic_policy(env, telemetry=None):
     return env
 
 
-def _child_env(env, *, flag_fetch=False):
+def _child_env(env, *, flag_fetch=False, login=None):
     """The env for a setup probe. ``flag_fetch`` lifts the quiet flags that block the CLI's feature-flag
-    and usage fetches (``FLAG_FETCH_BLOCKERS``), except one the user exported in ``env``."""
+    and usage fetches (``FLAG_FETCH_BLOCKERS``), except one the user exported in ``env``. ``login`` is the pooled
+    login core handed the caller (else the pool's current row, else the profile's single login)."""
     child = drop_api_credentials(dict(env))
+    # A setup probe child drops the rest of Hermes' internal credential names too (#514), except the
+    # backend overrides: _first_party reads them off the child to keep the probe behind the relay.
+    scrub_hermes_internal_env(child, keep=BACKEND_OVERRIDES + BACKEND_SWITCHES)
     apply_config_dir(child)
-    apply_profile_credential(child)
+    apply_login(child, login)
     reap_orphaned_refresh_lock(child)
     apply_traffic_policy(child)
     if flag_fetch:
@@ -585,24 +781,38 @@ def setup_status(command=None, env=None, timeout=20):
         return {"available": True, "logged_in": False, "plan": "", "detail": str(error), "login_command": login_command}
     # Only after the guards above: a refused setting must never start Claude Code, not even the login settle.
     settle_login(resolved, env, timeout, upstream)
-    try:
-        run = subprocess.run(resolved + ["auth", "status"], env=child, stdin=subprocess.DEVNULL,
-                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
-        auth = json.loads(run.stdout) if run.stdout.strip().startswith("{") else {}
-    except (OSError, ValueError, subprocess.SubprocessError):
-        auth = {}
-    logged_in = auth.get("loggedIn") is True
-    plan = str(auth.get("subscriptionType") or "")
+    logged_in, plan, metered = subscription_verdict(read_auth_status(resolved, child, timeout) or {})
     detail = "" if logged_in else LOGIN_HINT
-    # loggedIn is also true for a Console API key or a cloud backend; requests would then bill API usage.
-    provider = str(auth.get("apiProvider") or "firstParty")
-    metered = _METERED_AUTH.get(auth.get("authMethod")) or (f"the {provider} backend" if provider != "firstParty" else None)
-    if logged_in and metered:
+    if metered:
         # No login_command: Hermes setup would run `claude auth login` and print only "Login failed" when an
         # environment switch keeps the metered backend, so setup shows the whole instruction instead.
-        logged_in, detail, login_command = False, METERED_HINT.format(metered), None
+        detail, login_command = METERED_HINT.format(metered), None
     return {"available": True, "logged_in": logged_in, "plan": _plan_label(plan), "detail": detail,
             "login_command": login_command}
+
+
+def read_auth_status(resolved, child, timeout):
+    """Claude Code's offline ``auth status`` answer for the login in ``child``, or None when it could not be read
+    (the CLI failed to start, timed out, or printed something other than its JSON)."""
+    try:
+        run = subprocess.run(resolved + ["auth", "status"], env=child, stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+                             **no_window_kwargs())
+        auth = json.loads(run.stdout) if run.stdout.strip().startswith("{") else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return auth if isinstance(auth, dict) else None
+
+
+def subscription_verdict(auth):
+    """``(subscription_login, plan, metered)`` for an ``auth status`` answer. ``loggedIn`` is also true for a Console
+    API key or a cloud backend, whose requests bill API usage: ``metered`` names that login, and it is no
+    subscription login."""
+    logged_in = auth.get("loggedIn") is True
+    provider = str(auth.get("apiProvider") or "firstParty")
+    metered = _METERED_AUTH.get(auth.get("authMethod")) or (f"the {provider} backend" if provider != "firstParty" else None)
+    metered = metered if logged_in else None
+    return logged_in and not metered, str(auth.get("subscriptionType") or ""), metered
 
 
 def _first_party(env):
@@ -720,7 +930,7 @@ def discover_models(command=None, env=None, timeout=40):
     return list(routes.values())
 
 
-def fetch_usage(command=None, env=None, timeout=8):
+def fetch_usage(command=None, env=None, timeout=8, login=None):
     """``(rate_limits, None)`` from Claude Code's own ``get_usage`` control request, else ``(None, reason)``.
 
     The CLI fetches the plan limits with the login it already holds, so the plugin never reads or
@@ -733,7 +943,7 @@ def fetch_usage(command=None, env=None, timeout=8):
     if resolved is None:
         return None, INSTALL_HINT
     try:
-        child = _child_env(env)
+        child = _child_env(env, login=login)
         upstream = resolve_upstream()
     except (UnscopedSecretError, ClaudeCodeLoggedOut, ClaudeUpstreamConfigError) as error:
         return None, str(error)

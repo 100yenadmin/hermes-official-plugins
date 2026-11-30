@@ -100,7 +100,11 @@ def _spawn(monkeypatch, *, how, enabled, frames=None, handed=None):
         raise _Stop
 
     monkeypatch.setattr(directsdk, 'native_command', fake_command)
-    monkeypatch.setattr(directsdk, 'drop_open_turn_thinking', lambda frames, turn=None: seen.setdefault('out', REAL_DROP(frames, turn)))
+
+    def record_drop(frames, turn=None, *, fallbacks_by_frame=None):
+        return seen.setdefault('out', REAL_DROP(frames, turn, fallbacks_by_frame=fallbacks_by_frame))
+
+    monkeypatch.setattr(directsdk, 'drop_open_turn_thinking', record_drop)
     frames = frames or [user('q'), assistant(THINK, call('t1')), results('t1')]
     session = SimpleNamespace(spawn_how=how, drop_handed=handed)
     client = directsdk.Client(env={})

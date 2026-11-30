@@ -2,6 +2,7 @@
 import base64
 import codecs
 import copy
+import errno
 import gzip
 import hashlib
 import hmac
@@ -100,8 +101,34 @@ def rejected_window_reset(response):
     return round(reset) if math.isfinite(reset) and reset > 0 else None
 
 
+PLAN_WINDOW_HEADERS = ('anthropic-ratelimit-unified-status', 'anthropic-ratelimit-unified-representative-claim',
+                       'anthropic-ratelimit-unified-reset')
+
+
+def rejected_window_headers(response):
+    """The plan-window headers of a 429 that rejected a used-up window, else None: what Hermes reads (its
+    ``record_plan_window``) to move a pooled login on the first limit answer instead of retrying the spent one."""
+    if rejected_window_reset(response) is None:
+        return None
+    return {name: response.getheader(name) for name in PLAN_WINDOW_HEADERS if response.getheader(name)}
+
+
 class UpstreamIdle(OSError):
     """The upstream sent headers, then nothing for UPSTREAM_IDLE_SECONDS."""
+
+
+# A plain OSError names no failure by its class: an unreachable network raises one with only an errno
+# (#549). Winsock reports its own codes, so both spellings count.
+_NETWORK_ERRNOS = {code: name for name in ('ENETUNREACH', 'ENETDOWN', 'EHOSTUNREACH', 'EHOSTDOWN', 'ENETRESET')
+                   for code in (getattr(errno, name, None), getattr(errno, 'WSA' + name, None)) if code is not None}
+
+
+def failure_label(exc):
+    """The relay's failure label: the exception class, plus the errno name for a plain network OSError."""
+    name = type(exc).__name__
+    if type(exc) is OSError and exc.errno in _NETWORK_ERRNOS:
+        return f'{name}.{_NETWORK_ERRNOS[exc.errno]}'
+    return name
 
 
 def keepalive(sock):
@@ -1178,6 +1205,7 @@ class Capture:
         self.decoder = codecs.getincrementaldecoder('utf-8')()
         self.arguments = {}
         self.unparsed = []
+        self.lenient_tool_input = False
         # (id, native name, raw arguments) of each call whose streamed arguments did not parse.
         self.unparsed_calls = []
 
@@ -1225,7 +1253,14 @@ class Capture:
             # A no-argument tool call streams one input_json_delta with an empty partial_json.
             raw = self.arguments.pop(index)
             try:
-                self.message['content'][index]['input'] = json.loads(raw) if raw.strip() else {}
+                try:
+                    parsed = json.loads(raw) if raw.strip() else {}
+                except json.JSONDecodeError:
+                    # Raw tabs or newlines inside strings can occur in complete calls (#538). Keep the
+                    # call for delivery, but don't publish a session whose history needed lenient parsing.
+                    parsed = json.loads(raw, strict=False)
+                    self.lenient_tool_input = True
+                self.message['content'][index]['input'] = parsed
             except ValueError:
                 # Streamed tool input is not validated (``eager_input_streaming``): a reply cut at max_tokens ends
                 # mid-argument, and the API can stream invalid JSON. Dropped from native's turn at message_stop; the
@@ -1335,6 +1370,7 @@ class Admission:
         self.request_id = None
         self.status = None
         self.reset_at = None
+        self.plan_window = None
         self.failure = None
         self.unrestored = None
         # Log-only row parity (session mode): the latest profile, a retired native's handed-over one, queued notes.
@@ -1596,6 +1632,7 @@ class Handler(BaseHTTPRequestHandler):
             gate.request_id = response.getheader('request-id') or response.getheader('x-request-id')
             gate.status = response.status
             gate.reset_at = rejected_window_reset(response)
+            gate.plan_window = rejected_window_headers(response)
             self.send_response(response.status)
             for key, value in response.getheaders():
                 if key.lower() not in ('connection','transfer-encoding','server','date'):
@@ -1620,7 +1657,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
                 self.wfile.flush()
         except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError, TypeError) as exc:
-            gate.failure = type(exc).__name__
+            gate.failure = failure_label(exc)
         finally:
             with gate.lock:
                 gate.sockets.discard(upstream_socket)
