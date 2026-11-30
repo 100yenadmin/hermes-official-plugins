@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.5.0+session.24] - Unreleased
+
+- When the plugin refuses a request because the account would draw paid extra usage and `extra_usage` is `stop`, the refusal now tells Hermes when the plan limit resets. Hermes' fallback cooldown then stays on the fallback until that time, instead of re-trying Claude after 1, 2, 4 minutes and longer. Under `ask`, where the user may allow extra usage at any moment, and for a refusal whose reset is unknown, nothing changes.
+
 ## [0.5.0+session.23] - Unreleased
 
 Session mode follows pooled login changes with `fill_first` and keeps the current native's launch login with rotating strategies.

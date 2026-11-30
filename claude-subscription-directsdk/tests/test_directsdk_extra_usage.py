@@ -93,6 +93,36 @@ def test_a_spilling_window_follows_the_extra_usage_setting(native, mode, caplog)
         assert native.spawns() == 2
 
 
+@pytest.mark.parametrize("mode", ["stop", "ask"])
+def test_a_plan_limit_refusal_keeps_core_on_the_fallback_until_the_reset(native, mode):
+    """Under stop, core reads the refusal's reset from its body, so the fallback cooldown waits until the plan limit
+    resets instead of re-trying Claude after 1, 2, 4... minutes (issue 31). Under ask the user may allow extra usage
+    at any moment, so core keeps its short backoff. Through core's own extractor and cooldown."""
+    from agent.agent_runtime_helpers import extract_api_error_context
+    from agent.error_classifier import FailoverReason
+    from agent.fallback_cooldown import _arm_rate_limit_cooldown
+    from extra_usage import ClaudeExtraUsageBlocked
+    _settings(extra_usage=mode)
+    native(SPILLING)
+    with pytest.raises(ClaudeExtraUsageBlocked) as raised:
+        native()
+    reset_at = extract_api_error_context(raised.value).get("reset_at")
+    armed = _arm_rate_limit_cooldown(SimpleNamespace(_fallback_activated=False, _rate_limit_backoff_count=0),
+                                     FailoverReason.billing, reset_at)
+    if mode == "stop":
+        assert reset_at == RESETS
+        assert RESETS - time.time() - 5 <= armed <= RESETS - time.time() + 5  # the real reset, not 60 s
+    else:
+        assert reset_at is None and armed == 60
+
+
+def test_a_refusal_without_a_known_reset_leaves_core_its_backoff():
+    from agent.agent_runtime_helpers import extract_api_error_context
+    from extra_usage import ClaudeExtraUsageBlocked
+    error = ClaudeExtraUsageBlocked("Could not check whether this Claude account is drawing paid extra usage")
+    assert error.body is None and "reset_at" not in extract_api_error_context(error)
+
+
 def _answer(body):
     return json.dumps({"type": "control_response", "response": {
         "subtype": "success", "request_id": "hermes-usage", "response": {"rate_limits": body}}}) + "\n"

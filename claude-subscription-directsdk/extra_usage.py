@@ -38,9 +38,13 @@ class ClaudeExtraUsageBlocked(RuntimeError):
     """The account is drawing paid extra usage and the profile's `extra_usage` setting refuses it."""
     status_code = 429
 
-    def __init__(self, message, resets_at=None):
+    def __init__(self, message, resets_at=None, hold_until_reset=True):
         super().__init__(message)
         self.resets_at = resets_at
+        # Core reads a limit's reopening (epoch seconds) from body['resets_at'], so its fallback cooldown waits until
+        # the plan limit resets instead of re-trying Claude after 1, 2, 4... minutes. No known reset: no body. Under
+        # `ask` the user may allow extra usage at any moment, so core keeps its short backoff (hold_until_reset=False).
+        self.body = {'resets_at': resets_at} if resets_at and hold_until_reset else None
 
 
 def account_key(env):
@@ -205,7 +209,7 @@ def admit(key, setting, probe):
     what = (f"a plan window has reached the {reserve:g}% extra_usage_reserve_percent, so the next request may be "
             "billed as extra usage" if reserve < 100 else "this account is now drawing paid extra usage")
     raise ClaudeExtraUsageBlocked(f"Claude plan limit reached: {what}, and the extra_usage setting is '{current}', so "
-                                  f"the request was not sent.{when}{how}", resets_at)
+                                  f"the request was not sent.{when}{how}", resets_at, hold_until_reset=current != "ask")
 
 
 def reset():
