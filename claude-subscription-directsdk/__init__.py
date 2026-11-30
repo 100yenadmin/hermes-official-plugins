@@ -1,4 +1,5 @@
 """Claude Subscription DirectSDK (Experimental) — standalone Hermes model-provider registration."""
+from collections.abc import Mapping
 from datetime import datetime, timezone
 import logging
 import os
@@ -201,12 +202,98 @@ class ClaudeOAuthDirectSDKProfile(ProviderProfile):
 # The server's 400 when it bills a request to extra usage the account cannot draw (P#296; Team/Enterprise
 # "Ask your workspace admin", individual plans "Add more at claude.ai/settings/usage").
 THIRD_PARTY_EXTRA_USAGE = 'third-party apps now draw from'
+FLAT_PAID_FALLBACK_PROVIDERS = frozenset({'openai-codex'})
+
+
+def _flat_paid_fallback_only():
+    """Require flat-paid chains and allowed live and configured main providers."""
+    try:
+        # A delegated child can have a scoped chain that this hook cannot see.
+        if os.environ.get('HERMES_DELEGATED_CHILD_CONTEXT'):
+            return False
+        try:
+            from agent.delegation_context import is_delegated_child_context
+        except ImportError:
+            pass
+        else:
+            if is_delegated_child_context():
+                return False
+
+        from hermes_cli.config import load_config_readonly
+        from hermes_cli.fallback_config import get_fallback_chain
+        try:
+            from hermes_cli.fallback_config import _normalize_provider_id as normalize_provider
+        except ImportError:
+            normalize_provider = str.lower
+
+        config = load_config_readonly()
+        if not isinstance(config, Mapping):
+            return False
+        chain = get_fallback_chain(config)
+        if not chain:
+            return False
+
+        def is_flat_paid(entry):
+            provider = normalize_provider(str(entry.get('provider') or '').strip())
+            base_url = entry.get('base_url')
+            return provider in FLAT_PAID_FALLBACK_PROVIDERS and (base_url is None or not base_url.strip())
+
+        if not all(is_flat_paid(entry) for entry in chain):
+            return False
+
+        from agent.auxiliary_task_config import _get_auxiliary_task_config, _SESSION_AUXILIARY
+
+        auxiliary = config.get('auxiliary')
+        tasks = set(auxiliary) if isinstance(auxiliary, Mapping) else set()
+        try:
+            from hermes_cli.config import DEFAULT_CONFIG
+        except ImportError:
+            pass
+        else:
+            default_auxiliary = DEFAULT_CONFIG.get('auxiliary', {})
+            if isinstance(default_auxiliary, Mapping):
+                tasks.update(default_auxiliary)
+        try:
+            from hermes_cli.plugins import get_plugin_auxiliary_tasks
+        except ImportError:
+            pass
+        else:
+            tasks.update(entry['key'] for entry in get_plugin_auxiliary_tasks())
+        session_auxiliary = _SESSION_AUXILIARY.get()
+        if isinstance(session_auxiliary, dict):
+            tasks.update(session_auxiliary)
+
+        for task in tasks:
+            # Auxiliary routes can omit the model, so check entries before main-chain normalization.
+            auxiliary_chain = _get_auxiliary_task_config(task).get('fallback_chain')
+            if auxiliary_chain is None:
+                continue
+            if not isinstance(auxiliary_chain, list):
+                return False
+            for entry in auxiliary_chain:
+                if not isinstance(entry, dict) or not is_flat_paid(entry):
+                    return False
+
+        # A pinned auxiliary task can fall back to the live main model, which can override the profile config.
+        from agent.auxiliary_client import _read_main_provider
+
+        model_config = config.get('model')
+        configured_provider = model_config.get('provider') if isinstance(model_config, Mapping) else None
+        for main_provider in (_read_main_provider(), configured_provider):
+            if not isinstance(main_provider, str) or not main_provider.strip():
+                return False
+            main_provider = normalize_provider(main_provider.strip())
+            if main_provider != profile.name and main_provider not in FLAT_PAID_FALLBACK_PROVIDERS:
+                return False
+    except Exception:
+        return False
+    return True
 
 
 def _plan_limit(message):
-    # usage_window keeps core from switching providers on a plan limit and shows the message verbatim;
-    # no fallback: the next provider in the chain may be paid API usage.
-    return {'reason': 'billing', 'retryable': False, 'should_fallback': False,
+    # Lift the fallback veto only for flat-paid chains and allowed live and configured main providers. Keep the
+    # plan-limit context so core can show the refusal message verbatim.
+    return {'reason': 'billing', 'retryable': False, 'should_fallback': _flat_paid_fallback_only(),
             'error_context': {'usage_window': True, 'display_message': message}}
 
 
