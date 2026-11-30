@@ -206,7 +206,7 @@ FLAT_PAID_FALLBACK_PROVIDERS = frozenset({'openai-codex'})
 
 
 def _flat_paid_fallback_only():
-    """Check every route in the active profile's effective fallback chain."""
+    """Check every route in the effective main and auxiliary fallback chains."""
     try:
         # A delegated child can have a scoped chain that this hook cannot see.
         if os.environ.get('HERMES_DELEGATED_CHILD_CONTEXT'):
@@ -233,18 +233,53 @@ def _flat_paid_fallback_only():
         if not chain:
             return False
 
-        for entry in chain:
+        def is_flat_paid(entry):
             provider = normalize_provider(str(entry.get('provider') or '').strip())
             base_url = entry.get('base_url')
-            if provider not in FLAT_PAID_FALLBACK_PROVIDERS or (base_url is not None and base_url.strip()):
+            return provider in FLAT_PAID_FALLBACK_PROVIDERS and (base_url is None or not base_url.strip())
+
+        if not all(is_flat_paid(entry) for entry in chain):
+            return False
+
+        from agent.auxiliary_task_config import _get_auxiliary_task_config, _SESSION_AUXILIARY
+
+        auxiliary = config.get('auxiliary')
+        tasks = set(auxiliary) if isinstance(auxiliary, Mapping) else set()
+        try:
+            from hermes_cli.config import DEFAULT_CONFIG
+        except ImportError:
+            pass
+        else:
+            default_auxiliary = DEFAULT_CONFIG.get('auxiliary', {})
+            if isinstance(default_auxiliary, Mapping):
+                tasks.update(default_auxiliary)
+        try:
+            from hermes_cli.plugins import get_plugin_auxiliary_tasks
+        except ImportError:
+            pass
+        else:
+            tasks.update(entry['key'] for entry in get_plugin_auxiliary_tasks())
+        session_auxiliary = _SESSION_AUXILIARY.get()
+        if isinstance(session_auxiliary, dict):
+            tasks.update(session_auxiliary)
+
+        for task in tasks:
+            # Auxiliary routes can omit the model, so check entries before main-chain normalization.
+            auxiliary_chain = _get_auxiliary_task_config(task).get('fallback_chain')
+            if auxiliary_chain is None:
+                continue
+            if not isinstance(auxiliary_chain, list):
                 return False
+            for entry in auxiliary_chain:
+                if not isinstance(entry, dict) or not is_flat_paid(entry):
+                    return False
     except Exception:
         return False
     return True
 
 
 def _plan_limit(message):
-    # Lift the fallback veto only for an all-flat-paid chain. Keep the plan-limit context
+    # Lift the fallback veto only when every chain uses flat-paid routes. Keep the plan-limit context
     # so core can show the refusal message verbatim.
     return {'reason': 'billing', 'retryable': False, 'should_fallback': _flat_paid_fallback_only(),
             'error_context': {'usage_window': True, 'display_message': message}}

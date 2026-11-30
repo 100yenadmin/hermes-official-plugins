@@ -6,6 +6,7 @@ from conftest import PLUGIN_NAME
 
 CODEX = {'provider': 'openai-codex', 'model': 'gpt-6.1-sol'}
 ANTHROPIC = {'provider': 'anthropic', 'model': 'claude-opus-5-5'}
+OPENROUTER_AUX_ROUTE = {'provider': 'openrouter'}
 
 
 @pytest.fixture(params=['extra-usage-blocked', 'upstream-400'])
@@ -69,6 +70,58 @@ def test_plan_limit_fallback_reaches_core_classifier(profile, config_module, mon
     assert verdict.retryable is False
     assert verdict.should_fallback is True
     assert verdict.error_context['usage_window'] is True
+
+
+@pytest.mark.parametrize('task, chain, should_fallback', [
+    pytest.param('compression', [OPENROUTER_AUX_ROUTE], False, id='openrouter'),
+    pytest.param('compression', [{'provider': 'openai-codex'}], True, id='codex'),
+    pytest.param('compression', [{'provider': 'openai-codex', 'base_url': 'https://example.invalid/v1'}],
+                 False, id='custom-base-url'),
+    pytest.param('title_generation', 'bad', False, id='non-list'),
+    pytest.param('compression', ['bad'], False, id='non-dict-entry'),
+    pytest.param('compression', [], True, id='empty-list'),
+])
+def test_plan_limit_fallback_auxiliary_chain(profile, config_module, monkeypatch, plan_limit_error,
+                                             task, chain, should_fallback):
+    config = {'fallback_providers': [CODEX], 'auxiliary': {task: {'fallback_chain': chain}}}
+    monkeypatch.setattr(config_module, 'load_config_readonly', lambda: config)
+
+    assert profile.classify_api_error(plan_limit_error)['should_fallback'] is should_fallback
+
+
+def test_plugin_auxiliary_default_vetoes_plan_limit_fallback(profile, config_module, monkeypatch, plan_limit_error):
+    from hermes_cli import plugins
+
+    monkeypatch.setattr(config_module, 'load_config_readonly', lambda: {'fallback_providers': [CODEX]})
+    monkeypatch.setattr(plugins, 'get_plugin_auxiliary_tasks', lambda: [
+        {'key': 'x', 'defaults': {'fallback_chain': [OPENROUTER_AUX_ROUTE]}},
+    ])
+
+    assert profile.classify_api_error(plan_limit_error)['should_fallback'] is False
+
+
+def test_session_auxiliary_scope_vetoes_plan_limit_fallback(profile, config_module, monkeypatch, plan_limit_error):
+    from agent.auxiliary_task_config import session_auxiliary_scope
+
+    monkeypatch.setattr(config_module, 'load_config_readonly', lambda: {'fallback_providers': [CODEX]})
+
+    with session_auxiliary_scope({'session_only': {'fallback_chain': [OPENROUTER_AUX_ROUTE]}}):
+        assert profile.classify_api_error(plan_limit_error)['should_fallback'] is False
+
+
+def test_auxiliary_chain_veto_reaches_core_classifier(profile, config_module, monkeypatch, plan_limit_error):
+    from agent.error_classifier import classify_api_error
+
+    config = {
+        'fallback_providers': [CODEX],
+        'auxiliary': {'compression': {'fallback_chain': [OPENROUTER_AUX_ROUTE]}},
+    }
+    monkeypatch.setattr(config_module, 'load_config_readonly', lambda: config)
+
+    verdict = classify_api_error(plan_limit_error, provider=PLUGIN_NAME, model='sonnet')
+
+    assert verdict.should_fallback is False
+    assert verdict.error_context['hook_declines_fallback'] is True
 
 
 def test_unreadable_config_vetoes_plan_limit_fallback(profile, config_module, monkeypatch, plan_limit_error):
