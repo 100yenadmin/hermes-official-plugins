@@ -41,6 +41,9 @@ class ClaudeExtraUsageBlocked(RuntimeError):
     def __init__(self, message, resets_at=None):
         super().__init__(message)
         self.resets_at = resets_at
+        # Core reads a limit's reopening (epoch seconds) from body['resets_at'], so its fallback cooldown waits until
+        # the plan limit resets instead of re-trying Claude after 1, 2, 4... minutes. No known reset: no body.
+        self.body = {'resets_at': resets_at} if resets_at else None
 
 
 def account_key(env):
