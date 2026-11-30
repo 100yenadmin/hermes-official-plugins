@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.4.0+session.22] - Unreleased
+
+- When Claude refuses a request that would draw paid extra usage, the plugin asks Hermes to fall back only if it can read the active profile's fallback chain and every route uses `openai-codex` with no custom `base_url`. This includes routes from the legacy `fallback_model` setting. Delegated children always keep the veto. With no fallback chain configured, the refusal behaves as before.
+
 ## [0.4.0+session.21] - Unreleased
 
 - New setting `rebuild_boundary_mark` (bool, default off). With it on, a rebuilt native's first request places its one extra cache mark at the last row that equals the retired native's last request, not only when every row does. The comparison uses the keyed per-block digests. Without the mark, a rebuild whose replay differs further back than the API's ~20-block lookback rewrites the whole conversation, even though the retired native cached nearly all of it. The common case is native's own mid-conversation `role: system` row, which a replay never carries. On eva on 11-24 such rebuilds wrote 382k, 325k and 375k (05:48Z, 08:40Z, 08:47Z). In each, an entry the retired native wrote ended a few rows before that row.

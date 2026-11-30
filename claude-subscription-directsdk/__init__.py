@@ -1,4 +1,5 @@
 """Claude Subscription DirectSDK (Experimental) — standalone Hermes model-provider registration."""
+from collections.abc import Mapping
 from datetime import datetime, timezone
 import logging
 import os
@@ -201,12 +202,51 @@ class ClaudeOAuthDirectSDKProfile(ProviderProfile):
 # The server's 400 when it bills a request to extra usage the account cannot draw (P#296; Team/Enterprise
 # "Ask your workspace admin", individual plans "Add more at claude.ai/settings/usage").
 THIRD_PARTY_EXTRA_USAGE = 'third-party apps now draw from'
+FLAT_PAID_FALLBACK_PROVIDERS = frozenset({'openai-codex'})
+
+
+def _flat_paid_fallback_only():
+    """Check every route in the active profile's effective fallback chain."""
+    try:
+        # A delegated child can have a scoped chain that this hook cannot see.
+        if os.environ.get('HERMES_DELEGATED_CHILD_CONTEXT'):
+            return False
+        try:
+            from agent.delegation_context import is_delegated_child_context
+        except ImportError:
+            pass
+        else:
+            if is_delegated_child_context():
+                return False
+
+        from hermes_cli.config import load_config_readonly
+        from hermes_cli.fallback_config import get_fallback_chain
+        try:
+            from hermes_cli.fallback_config import _normalize_provider_id as normalize_provider
+        except ImportError:
+            normalize_provider = str.lower
+
+        config = load_config_readonly()
+        if not isinstance(config, Mapping):
+            return False
+        chain = get_fallback_chain(config)
+        if not chain:
+            return False
+
+        for entry in chain:
+            provider = normalize_provider(str(entry.get('provider') or '').strip())
+            base_url = entry.get('base_url')
+            if provider not in FLAT_PAID_FALLBACK_PROVIDERS or (base_url is not None and base_url.strip()):
+                return False
+    except Exception:
+        return False
+    return True
 
 
 def _plan_limit(message):
-    # usage_window keeps core from switching providers on a plan limit and shows the message verbatim;
-    # no fallback: the next provider in the chain may be paid API usage.
-    return {'reason': 'billing', 'retryable': False, 'should_fallback': False,
+    # Lift the fallback veto only for an all-flat-paid chain. Keep the plan-limit context
+    # so core can show the refusal message verbatim.
+    return {'reason': 'billing', 'retryable': False, 'should_fallback': _flat_paid_fallback_only(),
             'error_context': {'usage_window': True, 'display_message': message}}
 
 
