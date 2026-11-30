@@ -82,6 +82,50 @@ def test_plan_limit_fallback_main_provider(profile, config_module, monkeypatch, 
     assert profile.classify_api_error(plan_limit_error)['should_fallback'] is should_fallback
 
 
+@pytest.mark.parametrize('runtime_provider, model_config, should_fallback', [
+    pytest.param('anthropic', PLUGIN_MAIN_MODEL, False, id='anthropic-runtime'),
+    pytest.param(PLUGIN_NAME, PLUGIN_MAIN_MODEL, True, id='plugin-runtime'),
+    pytest.param(' OpenAI-Codex ', PLUGIN_MAIN_MODEL, True, id='codex-runtime'),
+    pytest.param(PLUGIN_NAME, ANTHROPIC, False, id='anthropic-config'),
+])
+def test_plan_limit_fallback_runtime_main_provider(profile, config_module, monkeypatch, plan_limit_error,
+                                                  runtime_provider, model_config, should_fallback):
+    from agent.auxiliary_client import scoped_runtime_main
+
+    config = {**CODEX_FALLBACK_CONFIG, 'model': model_config}
+    monkeypatch.setattr(config_module, 'load_config_readonly', lambda: config)
+
+    with scoped_runtime_main({'provider': runtime_provider, 'model': 'sonnet'}):
+        assert profile.classify_api_error(plan_limit_error)['should_fallback'] is should_fallback
+
+
+@pytest.mark.parametrize('runtime_provider', [
+    pytest.param('', id='blank'),
+    pytest.param(['openai-codex'], id='non-string'),
+])
+def test_invalid_runtime_main_provider_vetoes_plan_limit_fallback(profile, config_module, monkeypatch,
+                                                                 plan_limit_error, runtime_provider):
+    from agent import auxiliary_client
+
+    monkeypatch.setattr(config_module, 'load_config_readonly', lambda: CODEX_FALLBACK_CONFIG)
+    monkeypatch.setattr(auxiliary_client, '_read_main_provider', lambda: runtime_provider)
+
+    assert profile.classify_api_error(plan_limit_error)['should_fallback'] is False
+
+
+def test_unreadable_runtime_main_provider_vetoes_plan_limit_fallback(profile, config_module, monkeypatch,
+                                                                    plan_limit_error):
+    from agent import auxiliary_client
+
+    def unreadable():
+        raise OSError('fixture runtime main provider could not be read')
+
+    monkeypatch.setattr(config_module, 'load_config_readonly', lambda: CODEX_FALLBACK_CONFIG)
+    monkeypatch.setattr(auxiliary_client, '_read_main_provider', unreadable)
+
+    assert profile.classify_api_error(plan_limit_error)['should_fallback'] is False
+
+
 def test_plan_limit_fallback_reaches_core_classifier(profile, config_module, monkeypatch, plan_limit_error):
     from agent.error_classifier import FailoverReason, classify_api_error
 
