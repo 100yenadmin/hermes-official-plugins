@@ -33,8 +33,9 @@ try:
     from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
     from .process_tree import kill_process_tree, own_process_group, unreaped
     from .directsdk_setup import (
-        ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, PLUGIN_ID, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, PLUGIN_ID, _resolve as resolve_claude,
         apply_config_dir, apply_pool_login, apply_profile_credential, pool_login,
+        check_pooled_config_dir_billing, is_console_api_key,
         apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, max_concurrent, observe_rate_limit,
         reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
     from .directsdk_setup import session_mode_enabled, session_pool, claude_guidance_enabled, settle_answers_enabled, early_opener_enabled, drop_open_turn_thinking_enabled, rebuild_boundary_mark_enabled, QUIET_TRAFFIC
@@ -44,8 +45,9 @@ except ImportError:
     from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
     from process_tree import kill_process_tree, own_process_group, unreaped
     from directsdk_setup import (
-        ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, PLUGIN_ID, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, PLUGIN_ID, _resolve as resolve_claude,
         apply_config_dir, apply_pool_login, apply_profile_credential, pool_login,
+        check_pooled_config_dir_billing, is_console_api_key,
         apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, max_concurrent, observe_rate_limit,
         reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
     from directsdk_setup import session_mode_enabled, session_pool, claude_guidance_enabled, settle_answers_enabled, early_opener_enabled, drop_open_turn_thinking_enabled, rebuild_boundary_mark_enabled, QUIET_TRAFFIC
@@ -1252,6 +1254,8 @@ class Client:
         # The pooled Claude login core selected (`hermes auth add`), or None for the profile's single login. Core
         # rebuilds this client with the next row after a usage limit, so one client keeps one login.
         self._login = pool_login(api_key)
+        self._rejected_console_key = is_console_api_key(api_key)
+        self._verified_config_dir = None
         # Hermes snapshots routing metadata from client-shaped objects; this is not a credential.
         self.api_key = 'external-process'
         self.base_url = 'process://claude-subscription-directsdk-experimental'
@@ -1399,12 +1403,20 @@ class Client:
         resolved = resolve_claude(self.command, env)
         if resolved is None:
             raise ClaudeCodeMissing(INSTALL_HINT)
+        if self._rejected_console_key:
+            raise ClaudeCodeLoggedOut(CONSOLE_KEY_HINT)
         apply_config_dir(env)
         if pooled_login is not None:
             apply_pool_login(env, pooled_login)
         elif self.env is None:
             # The serving profile's own token, or none when its claude_config_dir picks the login.
             apply_profile_credential(env)
+        if self.env is None and pooled_login and pooled_login[0] == 'config_dir':
+            with self._lock:
+                verified = self._verified_config_dir == pooled_login[1]
+            if not verified and check_pooled_config_dir_billing(resolved, env):
+                with self._lock:
+                    self._verified_config_dir = pooled_login[1]
         # A refresh lock an earlier native left mid-refresh would fail this request (claude-code#95236).
         reap_orphaned_refresh_lock(env)
         # Anthropic or the profile's opted-in gateway; an explicit Client(env=...) fixture may name its own.
