@@ -1019,6 +1019,22 @@ def _log_rate_limit(summary):
                       summary.get('overage_status') or '-', bool(summary.get('using_overage')))
 
 
+def _rejected_rate_limit(event):
+    """Epoch reset and rejected plan-window headers from a rejected ``rate_limit_event``, else ``(None, None)``."""
+    info = event.get('rate_limit_info') if isinstance(event, dict) else None
+    if not isinstance(info, dict) or str(info.get('status') or '').strip().lower() != 'rejected':
+        return None, None
+    raw = info.get('resetsAt')
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw <= 0:
+        return None, None
+    reset = round(raw / 1000 if raw > 1e11 else raw)
+    headers = {'anthropic-ratelimit-unified-status': 'rejected', 'anthropic-ratelimit-unified-reset': str(reset)}
+    claim = str(info.get('rateLimitType') or '').strip()
+    if claim:
+        headers['anthropic-ratelimit-unified-representative-claim'] = claim
+    return reset, headers
+
+
 def _stderr_tail(native_stderr):
     """The first native stderr lines, for the raised error - a gateway-only failure with
     stderr sent to DEVNULL is undiagnosable (#44): the reporter had to patch the plugin to
@@ -1554,7 +1570,7 @@ class Client:
                 send(None)
                 watch.stop()
                 assistants, results, stopped, emitted = [], [], False, ''
-                rate_limit = None
+                rate_limit = rejected_reset = rejected_window = None
                 tool_stream = _ToolStream(hermes_names)
                 native_error = native_error_code = None
                 fast = False
@@ -1582,6 +1598,9 @@ class Client:
                         if summary:
                             rate_limit = summary
                             observe_rate_limit(env, summary)
+                        reset, window_headers = _rejected_rate_limit(event)
+                        if reset is not None:
+                            rejected_reset, rejected_window = reset, window_headers
                     elif kind == 'stream_event':
                         native = event['event']
                         if native['type'] == 'message_stop':
@@ -1642,7 +1661,11 @@ class Client:
                         home = env.get('HOME') or env.get('USERPROFILE')
                         login = env.get('CLAUDE_CONFIG_DIR') or str((Path(home) if home else Path.home()) / '.claude')
                         raise ClaudeCodeLoggedOut(f'{LOGGED_OUT_HINT} (native: {native_error}; cli: {resolved[0]}; login: {login}){_stderr_tail(native_stderr)}')
-                    raise ClaudeAPIError('Native API error: ' + native_error, NATIVE_ERROR_STATUS.get(str(native_error_code)))
+                    native_status = NATIVE_ERROR_STATUS.get(str(native_error_code))
+                    if native_error_code == 'rate_limit' and rejected_reset is not None:
+                        raise ClaudeAPIError('Native API error: ' + native_error, native_status,
+                                             resets_at=rejected_reset, plan_window=rejected_window)
+                    raise ClaudeAPIError('Native API error: ' + native_error, native_status)
                 if len(results) != 1 or not assistants or not stopped:
                     raise RuntimeError('Incomplete native response: assistant, message_stop and one result required')
                 final = results[0]
@@ -1794,7 +1817,7 @@ class Client:
                 self._session_spawn(session, request, kwargs, body, manifest, names, system, frames, timeout, env, resolved,
                                     upstream, fallbacks_by_frame=fallbacks_by_frame)
             emitted, native_error, native_error_code, final = '', None, None, None
-            rate_limit = None
+            rate_limit = rejected_reset = rejected_window = None
             handed, opener_attempted, stopped = None, False, False
             # Tool calls reach Hermes as native writes them, as on the per-call path (#164 #221 #326).
             tool_stream = _ToolStream(hermes_names)
@@ -1825,6 +1848,9 @@ class Client:
                     if summary:
                         rate_limit = summary
                         observe_rate_limit(env, summary)
+                    reset, window_headers = _rejected_rate_limit(event)
+                    if reset is not None:
+                        rejected_reset, rejected_window = reset, window_headers
                 elif kind == 'stream_event':
                     native = event['event']
                     delta = native.get('delta', {})
@@ -1884,7 +1910,11 @@ class Client:
                 raise ClaudeCodeLoggedOut(f'{LOGGED_OUT_HINT} (native: {native_error}; cli: {resolved[0]}; login: {login})')
             # Failures carry the status Hermes routes retry/fallback on, as per-call does.
             if native_error and not admission.used:
-                raise ClaudeAPIError('Native API error: ' + native_error, NATIVE_ERROR_STATUS.get(str(native_error_code)))
+                native_status = NATIVE_ERROR_STATUS.get(str(native_error_code))
+                if native_error_code == 'rate_limit' and rejected_reset is not None:
+                    raise ClaudeAPIError('Native API error: ' + native_error, native_status,
+                                         resets_at=rejected_reset, plan_window=rejected_window)
+                raise ClaudeAPIError('Native API error: ' + native_error, native_status)
             if not admission.used or admission.status != 200 or not admission.capture.complete:
                 first_attempt = f'upstream used: {admission.used}, status {admission.status}, capture ' + ('complete' if admission.capture.complete else 'incomplete') + (f', relay failure {admission.failure}' if admission.failure else '') + f', native retries denied: {admission.denied}'
                 if admission.error_text():
@@ -1896,7 +1926,8 @@ class Client:
                     # Keep the transport class visible to core's message-based classifier, as per-call does (main b1d956b).
                     message += f' [{phrase}]'
                 # A used-up plan window's reopening, as per-call carries it (main 72eb3b8).
-                raise ClaudeAPIError(message, status, request_id=admission.request_id, resets_at=admission.reset_at)
+                raise ClaudeAPIError(message, status, request_id=admission.request_id, resets_at=admission.reset_at,
+                                     plan_window=admission.plan_window)
             assistant = admission.capture.message
             refused = assistant.get('stop_reason') == 'refusal'
             # A denied native retry, a native error or a refusal leaves native's own state unknown: answer, then rebuild next step.

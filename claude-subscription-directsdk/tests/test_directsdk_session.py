@@ -199,6 +199,8 @@ for line in sys.stdin:
             out({'type':'result','subtype':'success','is_error':True,'num_turns':1,'result':'Not logged in'})
         elif row['type'] == 'user' and os.environ.get('NATIVE_ERROR'):
             # A plan limit native answers itself, with no upstream request.
+            if os.environ.get('RATE_EVENT'):
+                out({'type':'rate_limit_event','rate_limit_info':json.loads(os.environ['RATE_EVENT'])})
             out({'type':'assistant','error':os.environ['NATIVE_ERROR'],'message':{'role':'assistant','model':'<synthetic>','content':[{'type':'text','text':'limit reached'}]}})
             out({'type':'result','subtype':'success','is_error':True,'num_turns':1})
         elif row['type'] == 'user':
@@ -264,6 +266,7 @@ class Upstream:
                     if 'used up' in text:  # the plan window itself is spent, not a throttle while it is open
                         self.send_header('anthropic-ratelimit-unified-status', 'rejected')
                         self.send_header('anthropic-ratelimit-unified-reset', '1800000000')
+                        self.send_header('anthropic-ratelimit-unified-representative-claim', 'five_hour')
                     self.send_header('Content-Type', 'application/json')
                     self.send_header('Content-Length', str(len(error)))
                     self.end_headers()
@@ -943,6 +946,15 @@ def test_failures_carry_the_status_hermes_routes_on(rig):
     with pytest.raises(directsdk.ClaudeAPIError, match='limit reached') as native:
         step(client, [{'role': 'user', 'content': 'hi'}])
     assert native.value.status_code == 429
+    client.env['RATE_EVENT'] = json.dumps({'status': 'rejected', 'rateLimitType': 'five_hour', 'resetsAt': 1800000000})
+    with pytest.raises(directsdk.ClaudeAPIError, match='limit reached') as native_window:
+        step(client, [{'role': 'user', 'content': 'hi'}])
+    assert native_window.value.body == {'resets_at': 1800000000}
+    assert native_window.value.response.headers == {
+        'anthropic-ratelimit-unified-status': 'rejected',
+        'anthropic-ratelimit-unified-reset': '1800000000',
+        'anthropic-ratelimit-unified-representative-claim': 'five_hour',
+    }
     assert not directsdk._session_pool
 
 
@@ -2310,6 +2322,11 @@ def test_a_session_step_carries_a_used_up_windows_reopening(rig):
     with pytest.raises(directsdk.ClaudeAPIError, match='Incomplete upstream response') as used_up:
         step(rig.client(), [{'role': 'user', 'content': 'hit the limit, window used up'}])
     assert used_up.value.status_code == 429 and used_up.value.body == {'resets_at': 1800000000}
+    assert used_up.value.response.headers == {
+        'anthropic-ratelimit-unified-status': 'rejected',
+        'anthropic-ratelimit-unified-reset': '1800000000',
+        'anthropic-ratelimit-unified-representative-claim': 'five_hour',
+    }
     # A throttle while the window is open names no reopening, so core never benches the route for hours.
     with pytest.raises(directsdk.ClaudeAPIError, match='Incomplete upstream response') as throttle:
         step(rig.client(), [{'role': 'user', 'content': 'hit the limit'}])
