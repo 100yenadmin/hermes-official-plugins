@@ -87,6 +87,12 @@ Session mode carries main's per-request checks on every step.
 - The first-run login settle drops `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` unless you exported it, as main's `/usage` probe does.
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-08
+
+### Fixed
+
+- `hermes auth add` no longer adds a Claude config directory whose billing `claude auth status` cannot verify (it says why and asks you to fix `claude auth status` first), and an Anthropic Console API key (`sk-ant-api…`) that reached the credential pool is refused with a hint to add a `claude setup-token` token or a signed-in config directory instead of being used, so a pooled login cannot quietly bill API usage (#650, #658, thanks @Pybsama).
+
 ## [0.5.1] - 2026-12-08
 
 ### Fixed
