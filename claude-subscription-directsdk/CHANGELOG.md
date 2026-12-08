@@ -85,6 +85,11 @@ Session mode carries main's per-request checks on every step.
 - A launch profile's own turns keep its own Claude login under multiplexing. A Desktop backend that serves several profiles turns multiplexing on, and main's served-profile guard then counted the launch profile's own turns as served. A launch profile whose login is the shared `~/.claude` (no `claude_config_dir`, no token in its `.env`) was refused with "This profile has no Claude login of its own" on every Desktop turn. Core binds the launch profile's own secrets unstamped, so those turns now keep the launch login. A served profile without a login of its own is still refused, including in a cron worker whose process home is the served profile.
 - A changed `upstream_ca_file` (another path, new content, or added or removed while Hermes exports the same bundle) starts a new session instead of reusing one that trusts the old bundle.
 - The first-run login settle drops `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` unless you exported it, as main's `/usage` probe does.
+## [Unreleased]
+
+### Fixed
+
+- A request refused under `extra_usage: stop` or `ask` now tells Hermes when the plan window reopens and which account-wide window (`five_hour` or `seven_day`) is spent, the same way the relay's own limit answer does. With several pooled logins, the refused login is benched as a whole until that reset and the next login takes over; it used to be cooled down for the one requested model only, and Hermes' limit notice named no reset time (#688).
 
 ## [0.5.0] - 2026-11-28
 
