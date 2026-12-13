@@ -1925,7 +1925,8 @@ class Client:
                     raise ClaudeAPIError(
                         f'Native authentication error (login verified signed in; native: {native_error}; '
                         f'cli: {resolved[0]}; login: {login})', 401)
-                raise ClaudeCodeLoggedOut(logged_out_message(resolved[0], login))
+                hint = logged_out_message(resolved[0], login)
+                raise ClaudeCodeLoggedOut(f'{hint} (native: {native_error}; cli: {resolved[0]}; login: {login})', hint)
             # Failures carry the status Hermes routes retry/fallback on, as per-call does.
             if native_error and not admission.used:
                 native_status = NATIVE_ERROR_STATUS.get(str(native_error_code))
