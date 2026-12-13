@@ -18,7 +18,7 @@ optional_env:
 external_dependencies:
   - name: claude
     check: "claude --version"
-    install: "npm install -g @anthropic-ai/claude-code"
+    install: "curl -fsSL https://claude.ai/install.sh | bash"
 config_schema:
   claude_config_dir:
     type: string
