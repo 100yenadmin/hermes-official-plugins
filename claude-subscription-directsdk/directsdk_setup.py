@@ -887,6 +887,16 @@ def _resolves_to_shared_native_login(config_dir, env):
     return False
 
 
+def _refresh_in_flight(env):
+    """True while a live Claude Code holds ``.oauth_refresh.lock`` in the child's config dir, that is, while the lock
+    was bumped within ``_REFRESH_LOCK_LIVE_S``. A lock an earlier kill left behind stops counting that long after it."""
+    lock = _config_dir(env) / ".oauth_refresh.lock"
+    try:
+        return lock.is_dir() and time.time() - lock.stat().st_mtime <= _REFRESH_LOCK_LIVE_S
+    except OSError:
+        return False
+
+
 _probes = set()
 _probes_lock = threading.Lock()
 _reaper_registered = False
@@ -938,6 +948,15 @@ def _probe(argv, *, input, env, timeout, prefix):
         reader = threading.Thread(target=lambda: out.append(process.stdout.read()), daemon=True)
         reader.start()
         reader.join(timeout)
+        if reader.is_alive() and _refresh_in_flight(env):
+            # Killed after the server rotated its refresh token but before it renamed the new login over
+            # .credentials.json, Claude Code leaves the spent token there and the next start loses the login (#864).
+            # So wait out the refresh, for at most the lock's stale window, then give the answer the timeout again.
+            # A holder that keeps bumping the lock past that window is killed as before.
+            settle = time.monotonic() + _REFRESH_LOCK_STALE_S
+            while reader.is_alive() and _refresh_in_flight(env) and time.monotonic() < settle:
+                reader.join(0.1)
+            reader.join(timeout)
         if reader.is_alive():
             raise subprocess.TimeoutExpired(argv, timeout)
         return "".join(out)
@@ -955,6 +974,8 @@ def _probe(argv, *, input, env, timeout, prefix):
 
 # Claude Code's refresh lock is `stale: 60000, update: 5000`: a live holder bumps its mtime every 5 s.
 _REFRESH_LOCK_STALE_S = 60
+# A lock not bumped for three of those intervals has no live holder.
+_REFRESH_LOCK_LIVE_S = 15
 
 
 def _config_dir(env, windows=os.name == "nt"):
@@ -980,7 +1001,7 @@ def reap_orphaned_refresh_lock(env):
         pass
 
 
-def settle_login(resolved, env, timeout, upstream=None):
+def settle_login(resolved, env, timeout, upstream=None, *, child=None):
     """Let a due OAuth refresh land before a short-lived probe runs.
 
     Every Claude Code command starts the refresh at init, and ``auth status`` exits before it lands
@@ -988,7 +1009,7 @@ def settle_login(resolved, env, timeout, upstream=None):
     refresh token the CLI never saved, which forces a re-login. ``-p /usage`` is a local command that needs a
     valid token, so it waits for that refresh to be saved before exiting; it sends no Messages request. The
     plugin cannot tell whether a refresh is due without opening the credential store, so it always runs it."""
-    child = _child_env(env)  # the profile's config dir outranks an inherited one: reap where the probe looks
+    child = _child_env(env) if child is None else dict(child)  # preserve the selected probe login
     if "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" not in env:
         # As main's /usage probe: with this flag (on by default since telemetry is off) the CLI skips the account
         # fetch /usage makes, which is what waits for the due refresh to land.
@@ -1025,7 +1046,7 @@ def setup_status(command=None, env=None, timeout=20):
     except (UnscopedSecretError, ClaudeCodeLoggedOut, ClaudeUpstreamConfigError) as error:
         return {"available": True, "logged_in": False, "plan": "", "detail": str(error), "login_command": login_command}
     # Only after the guards above: a refused setting must never start Claude Code, not even the login settle.
-    settle_login(resolved, env, timeout, upstream)
+    settle_login(resolved, env, timeout, upstream, child=child)
     logged_in, plan, metered = subscription_verdict(read_auth_status(resolved, child, timeout) or {})
     detail = "" if logged_in else (f"Claude Code isn't signed in. Sign in with "
                                    f"`{sign_in_command(resolved[0], child.get('CLAUDE_CONFIG_DIR'))}`, then try again.")
@@ -1218,7 +1239,8 @@ def fetch_usage(command=None, env=None, timeout=8, login=None):
     The CLI fetches the plan limits with the login it already holds, so the plugin never reads or
     sends that token (catalog rule 11) and ``auth.adopt_external_logins: false`` keeps meaning what
     it says. It follows the same per-profile config dir as every native spawn, runs behind an unused
-    admission gate (zero inference), and fits under core's 10 s ``/usage`` hook deadline.
+    admission gate (zero inference), and fits under core's 10 s ``/usage`` hook deadline, except when
+    Claude Code is refreshing the login: ``_probe`` then waits for the refresh rather than kill it (#864).
     """
     env = dict(env if env is not None else os.environ)
     resolved = _resolve(command, env)

@@ -20,14 +20,14 @@ try:
                                   PLUGIN_ID, TOKEN_KEY_PREFIX, _config_dir, _resolve,
                                   apply_config_dir, apply_pool_login, apply_profile_credential, apply_traffic_policy,
                                   drop_api_credentials, fetch_usage, pool_login, read_auth_status,
-                                  powershell_word, scrub_hermes_internal_env, setup_status, sign_in_command, subscription_verdict)
+                                  powershell_word, scrub_hermes_internal_env, settle_login, setup_status, sign_in_command, subscription_verdict)
     from .extra_usage import usage_percent
 except ImportError:
     from directsdk_setup import (CONFIG_DIR_KEY_PREFIX, CONSOLE_API_KEY_PREFIX, CONSOLE_KEY_HINT, METERED_HINT,
                                  PLUGIN_ID, TOKEN_KEY_PREFIX, _config_dir, _resolve,
                                  apply_config_dir, apply_pool_login, apply_profile_credential, apply_traffic_policy,
                                  drop_api_credentials, fetch_usage, pool_login, read_auth_status,
-                                 powershell_word, scrub_hermes_internal_env, setup_status, sign_in_command, subscription_verdict)
+                                 powershell_word, scrub_hermes_internal_env, settle_login, setup_status, sign_in_command, subscription_verdict)
     from extra_usage import usage_percent
 
 BASE_URL = f"process://{PLUGIN_ID}"
@@ -107,6 +107,10 @@ def login_status(login, command=None, timeout=20):
     if resolved is None:
         return {"known": False, "logged_in": False, "plan": "", "metered": None, "detail": "Claude Code is not installed"}
     child = apply_traffic_policy(apply_pool_login(scrub_hermes_internal_env(drop_api_credentials(env)), login))
+    # The native config directory already reflects the pool row, including the default login.
+    # Do not let a plugin override select a different refresh lock during the settle.
+    child.pop("CLAUDE_SUBSCRIPTION_DIRECTSDK_CONFIG_DIR", None)
+    settle_login(resolved, env, timeout, child=child)
     auth = read_auth_status(resolved, child, timeout)
     if auth is None:
         return {"known": False, "logged_in": False, "plan": "", "metered": None,
