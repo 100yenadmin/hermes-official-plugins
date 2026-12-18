@@ -630,11 +630,11 @@ def replay_history(frames, send, receive, names=None, session=False, exited=None
     """Send Hermes' history: earlier user frames with shouldQuery false, each acknowledged by a zero-turn result."""
     for index, frame in enumerate(frames):
         frame = copy.deepcopy(frame)
-        if frame['type'] == 'user' and index < len(frames) - 1:
-            frame['shouldQuery'] = False
-        elif frame['type'] == 'user':
-            # Hermes' query is text, even when it starts with a native command such as /skills (#550).
+        if frame['type'] == 'user':
+            # Every user frame is Hermes' text. Native must not interpret a replayed command or @mention.
             frame['text_not_typed'] = True
+            if index < len(frames) - 1:
+                frame['shouldQuery'] = False
         send(frame)
         if frame.get('shouldQuery') is False:
             while True:
@@ -2516,6 +2516,8 @@ class NativeSession:
             request.process = request.admission = None
 
     def send(self, row):
+        if row.get('type') == 'user':
+            row = {**row, 'text_not_typed': True}
         with self.lock:
             self._write(row)
 

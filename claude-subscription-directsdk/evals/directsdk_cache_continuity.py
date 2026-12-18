@@ -37,7 +37,7 @@ TOOLS = [{"type": "function", "function": {"name": name, "description": "Public 
          for name in ("probe", "probe2", LONG_NAME)]
 SCENARIOS = {"S1": "per-call", "S2": "session alive", "S3": "idle restart",
              "S4": "LRU restart", "S5": "gateway restart", "S6": "review fork",
-             "S7": "model swap and back", "S8": "restart after first turn",
+             "S7": "model swap and back", "S8": "restart after first and live mention turns",
              "S9": "effort changes every turn, reasoning off included",
              "S10": "a conversation that starts on a reasoning-off turn"}
 # Hermes' reasoning per turn (its voice-turn route sends reasoning off for a voice note), and the effort native must
@@ -348,7 +348,7 @@ def scenario(native, binary, model, name, log, subscription=False, stream=False,
                     for k in ("divergence", "compared_to_turn", "old_prefix_sha256", "replayed_prefix_sha256"):
                         if k in receipt:
                             boundary[k] = receipt[k]
-                    if name == "S3" or (turn > 1 and name in ("S4", "S5")) or (name == "S8" and turn == 2):
+                    if name == "S3" or (turn > 1 and name in ("S4", "S5")) or (name == "S8" and turn in (2, 4)):
                         boundary["mode_expected"] = "cold or rebuild:*"
                         boundary["mode_ok"] = mode == "cold" or mode.startswith("rebuild:")
                     elif name == "S10" and turn == 2:
@@ -357,8 +357,8 @@ def scenario(native, binary, model, name, log, subscription=False, stream=False,
                         boundary["mode_expected"], boundary["mode_ok"] = "reused", mode == "reused"
                     report["pass"] &= boundary.get("mode_ok", True)
                     report["boundaries"].append(boundary)
-                    if name == "S8" and turn == 2:
-                        report["turn_2_boundary"] = boundary
+                    if name == "S8" and turn in (2, 4):
+                        report[f"turn_{turn}_boundary"] = boundary
                 for i, msg in enumerate(wire["messages"]):
                     if msg.get("role") == "system":
                         value = msg["content"]
@@ -388,7 +388,7 @@ def scenario(native, binary, model, name, log, subscription=False, stream=False,
                 if turn > 1:
                     if name == "S3":
                         time.sleep(1.5)
-                    if name in ("S5",) or (name == "S8" and turn == 2):
+                    if name in ("S5",) or (name == "S8" and turn in (2, 4)):
                         native._session_shutdown()
                         client.close()
                         client = new_client()
@@ -399,7 +399,10 @@ def scenario(native, binary, model, name, log, subscription=False, stream=False,
                     if name == "S6" and turn == 4:
                         request(copy.deepcopy(history) + [{"role": "user", "content": "Review the above."}],
                                 "claude-sonnet-5", turn, 0, 0, main=False)
-                history.append({"role": "user", "content": f"Public main question {turn}: run the probes."})
+                question = f"Public main question {turn}: run the probes."
+                if name == "S8" and turn == 3:
+                    question += " Recalled memory: rendered at @600 DPI."
+                history.append({"role": "user", "content": question})
                 chosen_model = "claude-sonnet-5" if name == "S7" and turn in (3, 4) else model
                 for round_number, tool_count in enumerate((2, 1, 1, 0), 1):
                     assistant = request(history, chosen_model, turn, round_number, tool_count,
@@ -423,6 +426,14 @@ def scenario(native, binary, model, name, log, subscription=False, stream=False,
             report["requests"] = len(peer.wires)
             report["account_email_reminder_requests"] = sum(
                 any(EMAIL_REMINDER in n.get("text", "") for n in nodes(wire)) for wire in peer.wires)
+            if name == "S8":
+                live = next((b for b in report["boundaries"] if b["turn"] == 3), {})
+                rebuilt = report.get("turn_4_boundary", {})
+                report["live_mention_replay_match"] = (live.get("mode") == "reused"
+                    and rebuilt.get("mode_ok") is True and rebuilt.get("match") is True
+                    and not any("The user @-mentioned" in node.get("text", "")
+                                for wire in peer.wires for node in nodes(wire)))
+                report["pass"] &= report["live_mention_replay_match"]
             if subscription:
                 report["subscription_emulated"] = report["native_account_context_requests"] > 0
                 report["pass"] &= report["subscription_emulated"] and report["account_email_reminder_requests"] == 0

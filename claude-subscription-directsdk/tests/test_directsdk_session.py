@@ -168,6 +168,8 @@ def query():
         out({'type':'result','subtype':'success','is_error':False,'num_turns':1,'usage':message['usage']})
 for line in sys.stdin:
     row = json.loads(line)
+    if row['type'] == 'user':
+        assert row.get('text_not_typed') is True
     if row['type'] == 'control_request':
         out({'type':'control_response','response':{'subtype':'success','request_id':row['request_id'],'response':{}}})
         out({'type':'control_request','request_id':'list','request':{'subtype':'mcp_message','server_name':'hermes','message':{'jsonrpc':'2.0','id':0,'method':'tools/list'}}})
