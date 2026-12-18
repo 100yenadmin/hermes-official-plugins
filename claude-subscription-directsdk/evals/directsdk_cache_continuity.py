@@ -429,7 +429,22 @@ def scenario(native, binary, model, name, log, subscription=False, stream=False,
             if name == "S8":
                 live = next((b for b in report["boundaries"] if b["turn"] == 3), {})
                 rebuilt = report.get("turn_4_boundary", {})
-                report["live_mention_replay_match"] = (live.get("mode") == "reused"
+                mention_bytes = {}
+                for receipt in report["receipts"]:
+                    if receipt.get("round") != 1 or receipt.get("turn") not in (3, 4):
+                        continue
+                    if not receipt.get("upstream_index"):
+                        continue
+                    wire = peer.wires[receipt["upstream_index"] - 1]
+                    rows = [row for row in wire["messages"] if row["role"] == "user"
+                            and any("@600 DPI" in node.get("text", "") for node in nodes(row))]
+                    if len(rows) == 1:
+                        mention_bytes[receipt["turn"]] = json.dumps(content(rows[0]), ensure_ascii=False,
+                                                                  separators=(",", ":")).encode("utf-8")
+                report["live_mention_row_byte_match"] = (len(mention_bytes) == 2
+                                                         and mention_bytes[3] == mention_bytes[4])
+                report["live_mention_replay_match"] = (report["live_mention_row_byte_match"]
+                    and live.get("mode") == "reused"
                     and rebuilt.get("mode_ok") is True and rebuilt.get("match") is True
                     and not any("The user @-mentioned" in node.get("text", "")
                                 for wire in peer.wires for node in nodes(wire)))

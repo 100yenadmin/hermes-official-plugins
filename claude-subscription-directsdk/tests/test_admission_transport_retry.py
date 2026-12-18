@@ -117,8 +117,11 @@ def _wait_for(predicate, timeout=5):
     assert predicate(), 'the relay did not record the upstream failure'
 
 
-def test_a_reset_before_the_first_body_byte_buys_one_retry(peer):
+@pytest.mark.parametrize("session", [False, True])
+def test_a_reset_before_the_first_body_byte_buys_one_retry_only_for_per_call(peer, session):
     gate = _gate(peer)
+    if session:
+        gate.first_turn = {}
     try:
         try:
             conn, response = _post(gate)
@@ -133,6 +136,15 @@ def test_a_reset_before_the_first_body_byte_buys_one_retry(peer):
         _wait_for(lambda: gate.failure is not None)
         source = getattr(gate, 'failure_source', None)
         forwarded = getattr(gate, 'forwarded', None)
+
+        if session:
+            conn, response = _post(gate)
+            assert response.status == 400
+            assert b'HERMES_MODEL_ADMISSION_CONSUMED' in _drain(response)
+            conn.close()
+            assert not forwarded and not gate.transport_retry_used
+            assert len(peer.calls) == 1
+            return
 
         conn, response = _post(gate)
         assert response.status == 200

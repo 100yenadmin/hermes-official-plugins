@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.5.7+session.26] - Unreleased
+
+- Forward-port the upstream 0.5.1–0.5.6 changes onto session.25 (which already carries the 0.5.7 model updates). Paid fallback is available following upstream, including delegated children. Session errors carry rejected plan-window reset data; all replayed user frames carry the not-typed mark. Session transport retry keeps its existing admission rule; per-call mode follows upstream. Pool auth add/status also settle the selected login before reading its status.
+
 ## [0.5.0+session.25] - Unreleased
 
 - Claude Opus 5.6 (`claude-opus-5-6`) and Claude Sonnet 5.6 (`claude-sonnet-5-6`), pinned at their 1M window, and the `opus` and `sonnet` aliases moved to them (upstream 40195e90 and f8af1811, 0.5.7). Both need Claude Code 2.1.354 or newer. Neither accepts a thinking-off setting, so a reasoning-off request omits it and asks for the lowest effort instead. `claude-opus-5-5` and `claude-sonnet-5-5` stay pinned. (session.24 was parked and never shipped.)

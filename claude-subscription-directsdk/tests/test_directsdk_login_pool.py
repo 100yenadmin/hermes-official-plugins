@@ -60,7 +60,12 @@ if sys.argv[1:3] == ['auth', 'status']:
 def test_hermes_auth_add_and_status_track_each_logins_health(profile, tmp_path, monkeypatch, capsys):
     login_pool = sys.modules[profile.auth_handler.__module__]  # the installed copy core calls, not the flat import
     script = tmp_path / "claude.py"
-    script.write_text(FAKE_STATUS, encoding="utf-8")
+    calls = tmp_path / "pool-status-calls.jsonl"
+    script.write_text(
+        "import json, os, sys\n"
+        f"with open({str(calls)!r}, 'a', encoding='utf-8') as log:\n"
+        "    log.write(json.dumps([os.environ.get('CLAUDE_CONFIG_DIR'), sys.argv[1:]]) + '\\n')\n"
+        + FAKE_STATUS, encoding="utf-8")
     # The stand-in CLI, run by this interpreter so Windows needs no shebang.
     monkeypatch.setattr(login_pool, "_resolve", lambda command, env: [sys.executable, str(script)])
     home, work = tmp_path / "claude-home", tmp_path / "claude-work"
@@ -84,6 +89,10 @@ def test_hermes_auth_add_and_status_track_each_logins_health(profile, tmp_path, 
     (work / "signed-in").write_text("")
     assert profile.auth_handler("status", SimpleNamespace())
     assert {row.label: row.last_status for row in load_pool(PLUGIN_NAME).entries()}["work"] != STATUS_DEAD
+    # Each pool add and status uses the same selected login for the settle and the auth-status read.
+    probes = [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()]
+    assert probes == [[str(login), args] for login in (home, work, home, work)
+                      for args in (["-p", "/usage"], ["auth", "status"])]
 
 
 def test_hermes_auth_add_refuses_what_is_not_a_claude_login(profile, tmp_path):
