@@ -18,7 +18,7 @@ def jpeg(width=8, height=6):
                             + width.to_bytes(2, 'big') + b'\x01\x01\x11\0').decode()
 
 
-DATA, OTHER = png(), jpeg()
+DATA, OTHER, BMP = png(), jpeg(), base64.b64encode(b'BM' + bytes(30)).decode()
 PLAIN = "    if not force and size <= int("
 # Native keeps an MCP image as an API image block. FAKE_IMAGE_RESIZE stands in for a native that recompresses it.
 # FAKE_IMAGE_TURNED swaps the blocks' order in native's copy.
@@ -117,8 +117,8 @@ def test_after_one_changed_image_the_next_ones_are_replayed_and_text_is_not(rig,
 
 @pytest.mark.parametrize('extra, content', [
     ({'is_error': True}, [picture()]),
-    ({}, [picture(media='image/tiff')]),
-    ({}, [picture(media='image/jpeg')]),  # the bytes are a PNG
+    ({}, [picture(BMP)]),  # Claude cannot read it: a note takes its place, a list of text alone
+    ({}, [{'type': 'text', 'text': 'Screenshot:'}, picture(BMP), picture()]),  # the note is a second text in a row
     ({}, [picture('not base64!')]),
     ({}, [picture(png(1991, 10))]),
     ({}, [picture(png(10, 1991))]),
@@ -134,6 +134,17 @@ def test_after_one_changed_image_the_next_ones_are_replayed_and_text_is_not(rig,
     ({}, [])])
 def test_what_native_could_not_keep_is_not_handed_to_it(extra, content):
     assert directsdk._mcp_content({'role': 'tool', 'tool_call_id': 'a', 'content': content, **extra}) is None
+
+
+@pytest.mark.parametrize('content', [
+    [picture(media='image/tiff')], [picture(media='image/jpeg')], [picture(OTHER)], [picture(OTHER, 'image/jpg')],
+    [{'type': 'image', 'source': {'data': OTHER, 'media_type': 'image/png', 'type': 'base64'}}], [picture(BMP), picture(OTHER)]])
+def test_a_corrected_picture_is_handed_over_as_a_replay_sends_it(content):
+    handed = directsdk._mcp_content({'role': 'tool', 'tool_call_id': 'a', 'content': content})
+    kept = [b if b['type'] == 'text' else {'type': 'image', 'source': {'type': 'base64', 'media_type': b['mimeType'], 'data': b['data']}} for b in handed]
+    _, frames = directsdk.prepare_history([{'role': 'tool', 'tool_call_id': 'a', 'content': content}])
+    assert kept == directsdk.content_blocks(content) == frames[0]['message']['content'][0]['content']
+    assert directsdk._kept_as_sent(kept, directsdk.content_blocks(content))
 
 
 def test_text_results_keep_their_exact_form():
