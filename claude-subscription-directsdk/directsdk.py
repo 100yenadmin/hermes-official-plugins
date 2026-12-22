@@ -2472,14 +2472,16 @@ class Client:
         if admission.unrestored:
             normalized_usage['native_admission']['unrestored'] = admission.unrestored
         finish = 'content_filter' if refused else 'length' if unparsed else 'tool_calls' if calls else ('length' if any(a.get('stop_reason') in ('max_tokens', 'model_context_window_exceeded') for a in assistants) else 'stop')
-        response = obj({'id': assistants[-1].get('id', 'claude-native'), 'model': model, 'object': 'chat.completion', 'choices': [{'index': 0, 'finish_reason': finish, 'message': message}], 'usage': normalized_usage})
+        # Claude's message names the model an alias (`opus`) resolved to; core reads a stream's from its last chunk.
+        answered = assistants[-1].get('model') or model
+        response = obj({'id': assistants[-1].get('id', 'claude-native'), 'model': answered, 'object': 'chat.completion', 'choices': [{'index': 0, 'finish_reason': finish, 'message': message}], 'usage': normalized_usage})
         if tool_stream is None:
             late = [dict(tc, index=i) for i, tc in enumerate(calls)]
         else:
             # Calls already streamed are not repeated; a refused one gets only what makes its arguments parse.
             late = tool_stream.close_refused() if refused else [
                 dict(tc, index=len(tool_stream.slots) + i) for i, tc in enumerate(c for c in calls if not tool_stream.streamed(c['id']))]
-        chunk = self._chunk(model, {'content': None, 'tool_calls': late or None, 'reasoning_details': [carrier], **({'refusal': message['refusal']} if refused else {})}, finish, normalized_usage)
+        chunk = self._chunk(answered, {'content': None, 'tool_calls': late or None, 'reasoning_details': [carrier], **({'refusal': message['refusal']} if refused else {})}, finish, normalized_usage)
         chunk._response = response
         return tail, message, chunk
 
