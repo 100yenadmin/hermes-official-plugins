@@ -86,7 +86,8 @@ def test_logged_out_cli_still_reports_logged_out(profile, tmp_path):
     """The renewal must never mask a logout: the answer still comes from `auth status`."""
     command, env, _, log = _setup(tmp_path, auth={"loggedIn": False})
     status = profile.setup_status(command=command, env=env)
-    assert not status["logged_in"] and "claude auth login" in status["detail"]
+    from directsdk_setup import sign_in_command
+    assert not status["logged_in"] and sign_in_command(command[0], env["CLAUDE_CONFIG_DIR"]) in status["detail"]
     assert [c["event"] for c in _calls(log)] == ["usage", "auth-status"]
 
 
