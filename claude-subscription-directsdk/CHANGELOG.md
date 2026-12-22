@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.5.0+session.25] - Unreleased
+
+- Claude Opus 5.6 (`claude-opus-5-6`) and Claude Sonnet 5.6 (`claude-sonnet-5-6`), pinned at their 1M window, and the `opus` and `sonnet` aliases moved to them (upstream 40195e90 and f8af1811, 0.5.7). Both need Claude Code 2.1.354 or newer. Neither accepts a thinking-off setting, so a reasoning-off request omits it and asks for the lowest effort instead. `claude-opus-5-5` and `claude-sonnet-5-5` stay pinned. (session.24 was parked and never shipped.)
+
 ## [0.5.0+session.23] - Unreleased
 
 Session mode follows pooled login changes with `fill_first` and keeps the current native's launch login with rotating strategies.
