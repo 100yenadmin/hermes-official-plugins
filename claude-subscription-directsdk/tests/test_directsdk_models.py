@@ -92,12 +92,18 @@ def test_5_6_never_receives_a_thinking_off_setting():
     def body(model, reasoning):
         return json.loads(directsdk.request_body({
             'model': model, 'messages': [{'role': 'user', 'content': 'go'}],
-            'extra_body': {'reasoning': reasoning}})[0])
+            'extra_body': {'reasoning': reasoning}, 'hermes_auxiliary': True})[0])
     for route in ('opus', 'opus-5-6', 'opus-5.6', 'claude-opus-5-6', 'claude-opus-5-6[1m]',
                   'sonnet', 'sonnet-5-6', 'sonnet-5.6', 'claude-sonnet-5-6', 'claude-sonnet-5-6[1m]'):
         assert 'thinking' not in body(route, {'enabled': False}), route
         assert 'context_management' not in body(route, {'enabled': False}), route
         assert body(route, {'enabled': True, 'effort': 'medium'})['thinking'] == {'type': 'adaptive', 'display': 'summarized'}, route
+        # This fork keeps adaptive thinking on a reasoning-off chat call; it must still never send a disable.
+        chat = json.loads(directsdk.request_body({
+            'model': route, 'messages': [{'role': 'user', 'content': 'go'}],
+            'extra_body': {'reasoning': {'enabled': False}}})[0])
+        assert chat['thinking'] == {'type': 'adaptive', 'display': 'summarized'}, route
+        assert chat['output_config'] == {'effort': 'low'}, route
 
 
 def test_haiku_5_5_never_receives_the_thinking_disable():
