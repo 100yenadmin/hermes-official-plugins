@@ -35,7 +35,7 @@ def test_error_request_id_is_bounded_and_safe(request_id, expected):
 ])
 def test_a_too_old_claude_code_says_to_update_it(text):
     error = directsdk.ClaudeAPIError(text, 400, request_id='req_01')
-    assert str(error) == f'{directsdk.CLI_TOO_OLD_HINT} {text} (request_id=req_01)'
+    assert str(error) == f'{directsdk.CLI_TOO_OLD_HINT % "claude update"} {text} (request_id=req_01)'
     assert 'run `claude update`' in str(error)
     # Only that 400: another status, or another 400, keeps its own words.
     assert str(directsdk.ClaudeAPIError(text, 500)) == text
