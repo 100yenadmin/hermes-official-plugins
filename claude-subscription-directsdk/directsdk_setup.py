@@ -350,10 +350,11 @@ def scrub_hermes_internal_env(env, keep=()):
     Hermes loads the launch profile's ``.env`` into ``os.environ``, and a multiplexed gateway serves
     every profile from that one process, so any other credential in it - a custom endpoint's
     ``key_env``, ``HERMES_CUSTOM_*``/``HERMES_PROVIDER_*`` keys, ``GATEWAY_RELAY_*`` auth, Tier-1
-    infrastructure and other-provider credentials - would reach every child this plugin spawns.
+    infrastructure and other-provider credentials - would reach a child spawned with that environment.
     The child needs none of it: its login, PATH/HOME, proxy and CA settings and the plugin's own
     flags all pass. The rules are core's spawn policy (``terminal_backends/local_env_policy.py``);
-    on a core without that module the environment passes unchanged. ``keep`` names (case-folded)
+    older cores have the module at ``tools/environments``, and on a core without it (or without the names
+    imported below) the environment passes unchanged. ``keep`` names (case-folded)
     survive the scrub: the setup probe's ``_first_party`` gate reads the inherited backend
     overrides off the child, so a probe keeps those and the relay replaces the base URL.
     An inherited Claude login selector that is also a provider credential fails before profile
