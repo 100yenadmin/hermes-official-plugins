@@ -31,6 +31,7 @@ from types import SimpleNamespace
 try:
     from . import concurrency
     from .admission import Admission
+    from .cli_facts import npm_modules
     from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from .process_tree import kill_process_tree, own_process_group, unreaped
     from .directsdk_setup import (
@@ -44,6 +45,7 @@ try:
 except ImportError:
     import concurrency
     from admission import Admission
+    from cli_facts import npm_modules
     from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from process_tree import kill_process_tree, own_process_group, unreaped
     from directsdk_setup import (
@@ -1296,6 +1298,46 @@ def process_workdir():
         return _process_cwd
 
 
+# An update takes the Claude Code binary away and puts a new one in its place within seconds. A process that has already
+# run this binary waits for it, counted once per disappearance; one it never saw is missing at once. Kept short: when
+# the update itself failed, the chat this turn falls back to may be what repairs it.
+UPDATE_GAP_S = 60
+_seen_cli, _gone_since = set(), {}
+
+
+def _resolve_program(command, env):
+    """``resolve_claude``, but None for the ~1 KB placeholder npm unpacks before its install script fetches the program."""
+    resolved = resolve_claude(command, env)
+    with suppress(OSError):
+        if resolved and npm_modules(resolved[0]) and os.path.getsize(resolved[0]) < 100_000:
+            return None
+    return resolved
+
+
+def _resolve_through_update(command, env, cancelled, timeout, beat):
+    """A generator returning ``resolve_claude(command, env)``; while it waits it yields ``beat()`` about once a second,
+    as ``concurrency.acquire`` does, so Hermes' stale timer sees a live call."""
+    key = (*command, env.get('CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND'))
+    resolved = _resolve_program(command, env)
+    if resolved is None and key in _seen_cli:
+        now = time.monotonic()
+        end = min(_gone_since.setdefault(key, now) + UPDATE_GAP_S, now + timeout)
+        if now < end:
+            logger.warning('Claude Code at %s is gone, probably being updated; waiting up to %.0f s for it', command[0], end - now)
+        next_beat = now + 1
+        while resolved is None and time.monotonic() < end:
+            if cancelled.wait(.2):
+                raise RuntimeError('Claude request cancelled')
+            if time.monotonic() >= next_beat:
+                next_beat = time.monotonic() + 1
+                yield beat()
+            resolved = _resolve_program(command, env)
+    if resolved is not None:
+        _seen_cli.add(key)
+        _gone_since.pop(key, None)
+    return resolved or resolve_claude(command, env)
+
+
 class Client:
     HERMES_SKIP_TRANSPORT_WRAP = True
     HERMES_SKIP_ASYNC_WRAP = True
@@ -1438,10 +1480,11 @@ class Client:
         finally:
             stream.close()
 
-    def _native_env(self, cache_ttl=None, *, pooled_login=None):
+    def _native_env(self, request, kwargs, timeout, *, pooled_login=None):
         """The child env for one native spawn (per-call request or session step), with main's per-request steps.
-        Returns ``(env, resolved, upstream, billed)``: ``billed`` is the env with its login applied and before the
-        quiet-traffic flags, which ``check_extra_usage`` asks about. ``cache_ttl`` is the request's hermes_cache_ttl."""
+        A generator (it yields liveness chunks while an update replaces Claude Code) returning
+        ``(env, resolved, upstream, billed)``: ``billed`` is the env with its login applied and before the
+        quiet-traffic flags, which ``check_extra_usage`` asks about."""
         env = _with_login_identity(_with_windows_essentials(dict(self.env if self.env is not None else os.environ)))
         if self.env is None:
             # Explicit env= is a controlled fixture and keeps its login; only Hermes' own env is filtered.
@@ -1452,7 +1495,8 @@ class Client:
                 raise RequestRejected('OAuth provider refuses conflicting native auth/backend overrides: ' + ', '.join(conflicts))
             scrub_hermes_internal_env(env)
         # Fail with the install hint, not a Popen FileNotFoundError, when Claude Code is absent.
-        resolved = resolve_claude(self.command, env)
+        resolved = yield from _resolve_through_update(self.command, env, request.cancelled, timeout,
+                                                      lambda: self._chunk(kwargs['model'], {}))
         if resolved is None:
             raise ClaudeCodeMissing(missing_hint(self.command, env))
         if self._rejected_console_key:
@@ -1480,7 +1524,7 @@ class Client:
         apply_traffic_policy(env)
         # Hermes asked for a 5m cache on this request (a delegated child). A `-p` turn is native's main
         # conversation bucket, so its own variable is the one that applies; a tier the user exported wins.
-        if cache_ttl == '5m':
+        if kwargs.get('hermes_cache_ttl') == '5m':
             env.setdefault('CLAUDE_CODE_PROMPT_CACHE_TTL', '5m')
         egress_env(env, upstream)
         # Hermes owns budgets; native's replayed reminder invalidates cached history.
@@ -1517,7 +1561,7 @@ class Client:
                     (root / 'tools.json').write_text(json.dumps(manifest), encoding='utf-8')
                     (root / 'inert_mcp.py').write_text(INERT_MCP, encoding='utf-8')
                     mcp = {'mcpServers': {'hermes': {'command': sys.executable, 'args': [str(root / 'inert_mcp.py'), str(root / 'tools.json')]}}}
-                env, resolved, upstream, billed = self._native_env(kwargs.get('hermes_cache_ttl'), pooled_login=self._login)
+                env, resolved, upstream, billed = yield from self._native_env(request, kwargs, timeout, pooled_login=self._login)
                 # Wait for a free slot (#329), then check extra usage: calls that ran meanwhile may have crossed the limit.
                 slot = yield from concurrency.acquire(max_concurrent(), request.cancelled, timeout,
                                                       lambda: self._chunk(kwargs['model'], {}))
@@ -1808,7 +1852,7 @@ class Client:
                                   f'session mode keeps the native launch login with credential pool strategy {strategy}; '
                                   'session mode needs fill_first to switch pooled logins', key='credential-pool-strategy')
                     pooled_login = _live_session_login(pool_scope, keys, messages, pooled_login)
-            env, resolved, upstream, billed = self._native_env(cache_ttl, pooled_login=pooled_login)
+            env, resolved, upstream, billed = yield from self._native_env(request, kwargs, timeout, pooled_login=pooled_login)
             # The extra_usage setting refuses each step before anything is billed, as main does per call (#43).
             check_extra_usage(resolved, billed, upstream)
         except BaseException:
