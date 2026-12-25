@@ -134,6 +134,15 @@ def test_a_text_and_an_image_in_one_round_reach_their_own_calls(rig):
     assert directsdk._native_text(sent(body, ids[0])) == 'PLAIN' and bare(sent(body, ids[1])) == directsdk.content_blocks([picture()])
 
 
+def test_the_key_order_inside_an_image_source_is_no_change():
+    import admission
+    source = {'type': 'base64', 'media_type': 'image/png', 'data': DATA}
+    rows = [{'type': 'tool_result', 'tool_use_id': 'a', 'content': [{'type': 'image', 'source': s}]} for s in (source, dict(reversed(source.items())))]
+    import json
+    assert len({json.dumps(admission._unmarked(row)) for row in rows}) == 1
+    assert len({json.dumps(admission._unmarked(row['content'][0])) for row in rows}) == 1
+
+
 def test_native_copies_are_compared_block_by_block():
     text, image = {'type': 'text', 'text': 'a'}, directsdk.content_blocks([picture()])[0]
     same = directsdk._kept_as_sent

@@ -1959,9 +1959,10 @@ class Client:
                 raise ClaudeAPIError('Native API error: ' + (native_error or str(final.get('subtype'))), NATIVE_ERROR_STATUS.get(str(native_error_code)))
             # Native persisted or truncated a result it got over MCP: its history keeps that rewrite, so answer, then replay
             # next step. Intact results in another order are unrestored too, and keep the session.
-            # A result with images is compared whatever the relay restored: it repairs only the newest row, and native
-            # would send its own copy from the next request on.
-            lossy = (any(not _kept_as_sent(rewritten.get(i), sent) for i, sent in replayed.items() if _images(sent))
+            # A round with images is compared whatever the relay restored: it repairs only the newest row, and native
+            # would send its own copy from the next request on. One the relay could not match is replayed too.
+            pictures = [i for i, sent in replayed.items() if _images(sent)]
+            lossy = (bool(pictures) and bool(admission.unrestored) or any(not _kept_as_sent(rewritten.get(i), replayed[i]) for i in pictures)
                      or bool(admission.unrestored) and any(not _native_text(kept).startswith(_native_text(replayed[i])) for i, kept in rewritten.items()))
             poisoned = poisoned or lossy
             # The relay dropped a call cut off mid-argument (finish length), but native's transcript keeps it, where it
