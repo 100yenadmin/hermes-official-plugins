@@ -85,10 +85,18 @@ def cache_write_tiers(usage):
     return {key: n for key in CACHE_WRITE_TIERS if type(n := creation.get(key)) is int and n >= 0}
 
 
+# Anthropic's 400 when a model needs a newer Claude Code than the one that sent the request.
+CLI_TOO_OLD = re.compile(r'version\s+\S+\s+or\s+(?:newer|later|higher)\s+is\s+required'
+                         r'|claude code\b.{0,80}\bdoes not support this model', re.IGNORECASE)
+CLI_TOO_OLD_HINT = 'This model needs a newer Claude Code: run `claude update`, then send your message again.'
+
+
 class ClaudeAPIError(RuntimeError):
     """A failed upstream or native-answered request; status_code is None when there is no HTTP equivalent."""
 
     def __init__(self, message, status_code=None, *, request_id=None, resets_at=None, plan_window=None):
+        if status_code == 400 and CLI_TOO_OLD.search(message):
+            message = CLI_TOO_OLD_HINT + ' ' + message
         request_id = _request_id(request_id)
         if request_id:
             message += f' (request_id={request_id})'
