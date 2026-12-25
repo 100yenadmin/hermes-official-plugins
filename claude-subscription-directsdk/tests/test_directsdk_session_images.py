@@ -134,6 +134,19 @@ def test_a_text_and_an_image_in_one_round_reach_their_own_calls(rig):
     assert directsdk._native_text(sent(body, ids[0])) == 'PLAIN' and bare(sent(body, ids[1])) == directsdk.content_blocks([picture()])
 
 
+def test_an_image_round_forwarded_in_another_order_is_answered_then_replayed(rig, caplog):
+    caplog.set_level('INFO', logger=directsdk._session_log.name)
+    client = rig.client()
+    client.env['FAKE_REVERSE'] = '1'
+    messages = [{'role': 'user', 'content': 'call probe in parallel'}]
+    first = step(client, messages)
+    messages.append(as_history(first))
+    messages += [{'role': 'tool', 'tool_call_id': c.id, 'content': [picture(data, media)]}
+                 for c, data, media in zip(first.choices[0].message.tool_calls, (DATA, OTHER), ('image/png', 'image/jpeg'))]
+    assert step(client, messages).choices[0].message.content
+    assert any('reason=native-rewrote-tool-result' in r.getMessage() for r in caplog.records)
+
+
 def test_the_key_order_inside_an_image_source_is_no_change():
     import admission
     source = {'type': 'base64', 'media_type': 'image/png', 'data': DATA}
