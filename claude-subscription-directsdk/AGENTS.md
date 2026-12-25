@@ -36,8 +36,8 @@ as too large, but this conversation is only 128K" error that blames the server.
   short names and pinned models the table wins, effort included, unlike upstream: a chat's model, request bytes and
   session identity never depend on the CLI's answer (`tests/test_directsdk_facts_identity.py` guards it). ONE snapshot
   per loaded plugin module (`installed_facts`; core loads one per profile home), taken at plugin import for the binary
-  resolved then, frozen even when none resolves, and never re-keyed by anything that changes at runtime. The read is
-  stat-only. Only discovery (reading the model list) writes the file, for the next process; a request never starts
+  resolved then, frozen even when none resolves, and never re-keyed by anything that changes at runtime. The read never
+  starts Claude Code. Only discovery (reading the model list) writes the file, for the next process; a request never starts
   Claude Code for it.
 - Discovery reads the account's own picker, which Claude Code serves only first-party (behind any
   `ANTHROPIC_BASE_URL` it logs `[servedCatalog] off (not_first_party)`). The `initialize`
