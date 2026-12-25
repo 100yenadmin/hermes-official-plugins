@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- Hermes' other secrets stay out of Claude Code on Hermes 1.3.0 too: its rules are read from their new place (`terminal_backends`), older versions still from the old one.
+
 ## [0.5.7+session.26] - Unreleased
 
 - Forward-port the upstream 0.5.1–0.5.6 changes onto session.25 (which already carries the 0.5.7 model updates). Paid fallback is available following upstream, including delegated children. Session errors carry rejected plan-window reset data; all replayed user frames carry the not-typed mark. Session transport retry keeps its existing admission rule; per-call mode follows upstream. Pool auth add/status also settle the selected login before reading its status.
