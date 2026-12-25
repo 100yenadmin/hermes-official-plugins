@@ -1975,7 +1975,11 @@ class Client:
             # A round with images is compared whatever the relay restored: it repairs only the newest row, and native
             # would send its own copy from the next request on. One the relay could not match is replayed too.
             pictures = [i for i, sent in replayed.items() if _images(sent)]
-            lossy = (bool(pictures) and bool(admission.unrestored) or any(not _kept_as_sent(rewritten.get(i), replayed[i]) for i in pictures)
+            changed = any(not _kept_as_sent(rewritten.get(i), replayed[i]) for i in pictures)
+            if changed:
+                global _native_changes_images
+                _native_changes_images = True
+            lossy = (bool(pictures) and bool(admission.unrestored) or changed
                      or bool(admission.unrestored) and any(not _native_text(kept).startswith(_native_text(replayed[i])) for i, kept in rewritten.items()))
             poisoned = poisoned or lossy
             # The relay dropped a call cut off mid-argument (finish length), but native's transcript keeps it, where it
@@ -2400,11 +2404,18 @@ def _message_key(message):
     return json.dumps([role, message.get('content')], sort_keys=True)
 
 
+# Set once native changed an image that SESSION_IMAGE_CHARS and _SIDE let through (a Claude Code update with other limits).
+# Such a round ends the native and the next step starts cold; later images are replayed until this process restarts.
+_native_changes_images = False
+
+
 def _session_expects(expect, suffix):
     if not suffix:
         return False
     if expect == 'user':
         return all(m.get('role') == 'user' for m in suffix)
+    if _native_changes_images and any(isinstance(m.get('content'), list) for m in suffix):
+        return False
     return (len(suffix) == len(expect) and all(m.get('role') == 'tool' and _mcp_content(m) is not None for m in suffix)
             and {m.get('tool_call_id') for m in suffix} == expect)
 

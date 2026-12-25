@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+- Session mode: once Claude Code changes a picture that the plugin's limits let through (an update with smaller limits, say), later pictures are replayed until Hermes restarts. Before, every such picture ended the process and the next step started cold.
+- `evals/directsdk_image_limits.py` measures Claude Code's limits again, not the plugin's own.
+
 ## [0.5.10+session.27] - Unreleased
 
 - Session mode: a tool result with small PNG or JPEG images goes to the live native instead of starting a new one. Larger images, other list content and any image native changed are replayed as before.

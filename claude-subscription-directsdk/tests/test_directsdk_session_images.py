@@ -31,6 +31,7 @@ KEEPS = """    if any(b['type'] == 'image' for b in result['content']):
 def native_with_images(monkeypatch):
     assert session_tests.NATIVE.count(PLAIN) == 1
     monkeypatch.setattr(session_tests, 'NATIVE', session_tests.NATIVE.replace(PLAIN, KEEPS + PLAIN))
+    monkeypatch.setattr(directsdk, '_native_changes_images', False, raising=False)
 
 
 def picture(data=DATA, media='image/png'):
@@ -91,6 +92,27 @@ def test_an_image_native_changed_is_answered_then_replayed(rig, caplog, change, 
     assert any('reason=native-rewrote-tool-result' in r.getMessage() for r in caplog.records)
     messages += [as_history(second), {'role': 'user', 'content': 'hello'}]
     assert mode(step(client, messages)) != 'reused' and len(rig.spawned()) == 2
+
+
+def test_after_one_changed_image_the_next_ones_are_replayed_and_text_is_not(rig, caplog):
+    """A Claude Code update that shrinks images earlier costs one cold start per Hermes process, not one per image."""
+    caplog.set_level('INFO', logger=directsdk._session_log.name)
+
+    def round_with(client, content, ask):
+        messages = [{'role': 'user', 'content': ask}]
+        first = step(client, messages)
+        messages.append(as_history(first))
+        messages += [{'role': 'tool', 'tool_call_id': c.id, 'content': content} for c in first.choices[0].message.tool_calls]
+        return mode(step(client, messages))
+
+    client = rig.client()
+    client.env['FAKE_IMAGE_RESIZE'] = OTHER
+    shot = [{'type': 'text', 'text': 'Screenshot:'}, picture()]
+    kills = lambda: sum('reason=native-rewrote-tool-result' in r.getMessage() for r in caplog.records)
+    assert round_with(client, shot, 'call probe in parallel') == 'reused' and kills() == 1
+    # Another chat: its image never reaches the live native, so nothing is changed and nothing starts cold.
+    assert round_with(client, shot, 'call probe in parallel, another chat').startswith('rebuild') and kills() == 1
+    assert round_with(client, 'plain text', 'call probe in parallel, a third chat') == 'reused' and kills() == 1
 
 
 @pytest.mark.parametrize('extra, content', [
