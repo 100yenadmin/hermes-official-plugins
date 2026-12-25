@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-- Hermes' other secrets stay out of Claude Code on Hermes 1.3.0 too: its rules are read from their new place (`terminal_backends`), older versions still from the old one.
+- Hermes' other secrets stay out of Claude Code once Hermes drops the old name of its rules (`tools.environments`): they are read from their new place (`terminal_backends`), on older versions still from the old one.
 
 ## [0.5.7+session.26] - Unreleased
 

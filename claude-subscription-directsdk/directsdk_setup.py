@@ -326,7 +326,7 @@ def scrub_hermes_internal_env(env, keep=()):
     try:
         try:
             from terminal_backends import local_env_policy as policy
-        except ModuleNotFoundError:  # an older core; newer ones only redirect this name, until Hermes 1.3.0
+        except ImportError:  # an older core; newer ones only redirect this name, and will drop it
             from tools.environments import local_env_policy as policy
         (_ALWAYS_STRIP_FOLDED, _HERMES_PROVIDER_ENV_FORCE_PREFIX, _home_declared_key_env, _is_hermes_internal_secret,
          _is_provider_env_blocklisted, _registry_adapter_secret_env) = (

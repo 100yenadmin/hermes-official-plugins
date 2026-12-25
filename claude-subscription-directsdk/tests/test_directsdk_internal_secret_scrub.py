@@ -160,9 +160,12 @@ def _without(monkeypatch, *names):
             monkeypatch.delattr(sys.modules[package], module, raising=False)
 
 
-@pytest.mark.parametrize("home, gone", [("terminal_backends", "tools.environments"), ("tools.environments", "terminal_backends")])
-def test_the_scrub_works_with_the_policy_in_its_new_and_in_its_old_place(monkeypatch, home, gone):
-    """Hermes moved the module to ``terminal_backends``; the old name is a redirect that ends with 1.3.0."""
+@pytest.mark.parametrize("home, gone, leftover", [
+    ("terminal_backends", "tools.environments", False), ("tools.environments", "terminal_backends", False),
+    # A downgraded checkout can keep an empty `terminal_backends/` folder, which imports as a package without the module.
+    ("tools.environments", "terminal_backends", True)])
+def test_the_scrub_works_with_the_policy_in_its_new_and_in_its_old_place(monkeypatch, home, gone, leftover):
+    """Hermes moved the module to ``terminal_backends``; the old name is a redirect that will go."""
     import types
     import directsdk_setup
 
@@ -171,8 +174,13 @@ def test_the_scrub_works_with_the_policy_in_its_new_and_in_its_old_place(monkeyp
     package.local_env_policy, package.__path__ = policy, []
     monkeypatch.setitem(sys.modules, home, package)
     monkeypatch.setitem(sys.modules, home + ".local_env_policy", policy)
-    monkeypatch.setitem(sys.modules, gone, None)
-    monkeypatch.setitem(sys.modules, gone + ".local_env_policy", None)
+    empty = types.ModuleType(gone)
+    empty.__path__ = []
+    monkeypatch.setitem(sys.modules, gone, empty if leftover else None)
+    if leftover:
+        monkeypatch.delitem(sys.modules, gone + ".local_env_policy", raising=False)
+    else:
+        monkeypatch.setitem(sys.modules, gone + ".local_env_policy", None)
     env = dict(ALWAYS="a", _FORCE_X="b", INTERNAL="c", OTHER_KEY="d", KEEP="1")
     assert directsdk_setup.scrub_hermes_internal_env(env) == {"KEEP": "1"}
 
