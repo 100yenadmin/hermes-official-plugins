@@ -31,10 +31,10 @@ from types import SimpleNamespace
 try:
     from . import concurrency
     from .admission import Admission
-    from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
+    from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from .process_tree import kill_process_tree, own_process_group, unreaped
     from .directsdk_setup import (
-        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, logged_out_message, missing_hint, PLUGIN_ID, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, missing_hint, PLUGIN_ID, _resolve as resolve_claude,
         apply_config_dir, apply_pool_login, apply_profile_credential, pool_login,
         is_console_api_key,
         apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, login_confirmed_signed_in, max_concurrent, observe_rate_limit,
@@ -43,10 +43,10 @@ try:
 except ImportError:
     import concurrency
     from admission import Admission
-    from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
+    from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from process_tree import kill_process_tree, own_process_group, unreaped
     from directsdk_setup import (
-        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, logged_out_message, missing_hint, PLUGIN_ID, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, missing_hint, PLUGIN_ID, _resolve as resolve_claude,
         apply_config_dir, apply_pool_login, apply_profile_credential, pool_login,
         is_console_api_key,
         apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, login_confirmed_signed_in, max_concurrent, observe_rate_limit,
@@ -86,10 +86,18 @@ def cache_write_tiers(usage):
     return {key: n for key in CACHE_WRITE_TIERS if type(n := creation.get(key)) is int and n >= 0}
 
 
+# Anthropic's 400 when a model needs a newer Claude Code than the one that sent the request.
+CLI_TOO_OLD = re.compile(r'version\s+\S+\s+or\s+(?:newer|later|higher)\s+is\s+required'
+                         r'|claude code\b.{0,80}\bdoes not support this model', re.IGNORECASE)
+CLI_TOO_OLD_HINT = 'This model needs a newer Claude Code: run `claude update`, then send your message again.'
+
+
 class ClaudeAPIError(RuntimeError):
     """A failed upstream or native-answered request; status_code is None when there is no HTTP equivalent."""
 
     def __init__(self, message, status_code=None, *, request_id=None, resets_at=None, plan_window=None):
+        if status_code == 400 and CLI_TOO_OLD.search(message):
+            message = CLI_TOO_OLD_HINT + ' ' + message
         request_id = _request_id(request_id)
         if request_id:
             message += f' (request_id={request_id})'
@@ -476,7 +484,9 @@ def native_format_schema(node):
     return out
 
 
-def request_body(kwargs):
+def request_body(kwargs, facts=None):
+    """``facts``: the installed Claude Code's model facts (cli_facts), which decide the thinking policy and effort
+    levels of models the plugin does not pin."""
     allowed = {'model', 'messages', 'tools', 'stream', 'stream_options', 'max_tokens', 'max_completion_tokens',
                'temperature', 'top_p', 'stop', 'extra_body', 'extra_headers', 'timeout', 'tool_choice', 'parallel_tool_calls', 'n', 'response_format',
                'hermes_auxiliary', 'hermes_cache_ttl'}
@@ -516,15 +526,15 @@ def request_body(kwargs):
         if effort not in (None, 'none', 'low', 'medium', 'high', 'xhigh', 'max'):
             raise RequestRejected('Unsupported native reasoning effort')
         if reasoning.get('enabled') is False or effort == 'none':
-            if supports_adaptive_thinking(kwargs.get('model')) and kwargs.get('hermes_auxiliary') is not True:
+            if supports_adaptive_thinking(kwargs.get('model'), facts) and kwargs.get('hermes_auxiliary') is not True:
                 # A conversation step keeps thinking on at the lowest effort: Hermes turns reasoning off for single
                 # turns (its voice-turn route, a thinking-only truncation's continuation), and toggling the thinking
                 # parameters drops the conversation's message cache, a full history rewrite each way. Effort alone
                 # keeps it (owner decision 2026-11-23: it adds thinking, never removes any). Auxiliary one-shots
                 # share no conversation cache and keep the off below.
                 body['thinking'] = {'type': 'adaptive', 'display': 'summarized'}
-                body['output_config'] = {'effort': 'low'}
-            elif accepts_thinking_disable(kwargs.get('model')):
+                body['output_config'] = {'effort': supported_effort(kwargs.get('model'), 'low', facts)}
+            elif accepts_thinking_disable(kwargs.get('model'), facts):
                 body['thinking'] = {'type': 'disabled'}
                 # Native clear-thinking context edits are invalid when thinking is disabled.
                 body['context_management'] = {'edits': []}
@@ -532,16 +542,16 @@ def request_body(kwargs):
                 # The disable is impossible here, and with no effort native thinks at its default
                 # (hundreds to ~1k reasoning tokens on a short structured answer, 2x the latency).
                 # The lowest effort is the nearest "off": it reaches --effort below.
-                body['output_config'] = {'effort': 'low'}
+                body['output_config'] = {'effort': supported_effort(kwargs.get('model'), 'low', facts)}
         else:
             # Routes without adaptive thinking (Haiku 4.5) 400 on the block; their own
             # default thinking plus the effort signal below stand in for it.
-            if reasoning.get('enabled') is True and supports_adaptive_thinking(kwargs.get('model')):
+            if reasoning.get('enabled') is True and supports_adaptive_thinking(kwargs.get('model'), facts):
                 # 4.7+ defaults thinking.display to "omitted" (empty thinking + signature only),
                 # which leaves Hermes' reasoning panel blank. Mirror core's anthropic_adapter.
                 body['thinking'] = {'type': 'adaptive', 'display': 'summarized'}
             if effort:
-                body['output_config'] = {'effort': effort}
+                body['output_config'] = {'effort': supported_effort(kwargs.get('model'), effort, facts)}
     # Pop the extra_body contract first, then prefer an explicit non-None response_format.
     # kwargs.get('response_format', body.pop(...)) evaluated the default eagerly and dropped
     # the schema when a caller passed response_format=None (a common SDK default).
@@ -1366,7 +1376,10 @@ class Client:
         request = request or self._register()
         fallbacks_by_frame = {}
         try:
-            body, manifest, names = request_body(kwargs)
+            # What the installed Claude Code says about models the plugin does not pin: this process's one frozen
+            # snapshot, so a chat's body never changes while the process lives. A stat-only read, never a spawn.
+            facts = installed_facts(self.command, self.env)
+            body, manifest, names = request_body(kwargs, facts)
             system, frames = prepare_history(kwargs.get('messages', []), names, fallbacks_by_frame=fallbacks_by_frame)
             if kwargs.get('tools') and claude_guidance_enabled():
                 system = with_guidance(system)

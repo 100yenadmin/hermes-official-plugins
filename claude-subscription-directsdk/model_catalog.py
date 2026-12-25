@@ -1,4 +1,6 @@
 """Pinned native routes; a loopback gateway needs explicit long-context selection."""
+import re
+
 CONTEXT_WINDOWS = {
     'claude-sonnet-5-6': 1_000_000,
     'claude-sonnet-5-5': 1_000_000,
@@ -72,14 +74,71 @@ def _route_base(base):
     return base
 
 
+# What a Claude model id looks like (`claude-opus-5-5`, `claude-haiku-4-5-20251001`).
+CLAUDE_MODEL_ID = re.compile(r'claude-[a-z0-9]+(?:-[a-z0-9]+)*')
+
+
+# `claude-<family>-<major>[-<minor>][-<yyyymmdd>]`: `claude-opus-5-5`, `claude-opus-5`, `claude-haiku-4-5-20251001`.
+_VERSIONED_ID = re.compile(r'claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?')
+
+
+def _family_version(model):
+    """``(family, (major, minor))`` of a versioned Claude model id, or None."""
+    match = _VERSIONED_ID.fullmatch(model)
+    return (match.group(1), (int(match.group(2)), int(match.group(3) or 0))) if match else None
+
+
+def _newest_pinned():
+    """Each family's newest pinned model: ``{family: ((major, minor), window)}``, read from CONTEXT_WINDOWS."""
+    newest = {}
+    for model, window in CONTEXT_WINDOWS.items():
+        parsed = _family_version(model)
+        if parsed and (parsed[0] not in newest or parsed[1] > newest[parsed[0]][0]):
+            newest[parsed[0]] = (parsed[1], window)
+    return newest
+
+
+NEWEST_PINNED = _newest_pinned()
+
+
+def context_window(canonical):
+    """The window a canonical model id runs at, or None for Claude Code's 200K default.
+
+    The pinned window; else, for a model the table does not pin, 1M when its family's newest pinned model is 1M
+    and it is at least as new (a new Opus, Sonnet, Fable or Mythos is long-context like the one before it, so it
+    needs no pin). Older unpinned models (Opus 4.6 in the picker) and families whose newest pinned model is 200K
+    keep the default."""
+    if canonical in CONTEXT_WINDOWS:
+        return CONTEXT_WINDOWS[canonical]
+    parsed = _family_version(canonical)
+    newest = NEWEST_PINNED.get(parsed[0]) if parsed else None
+    if newest and newest[1] == 1_000_000 and parsed[1] >= newest[0]:
+        return 1_000_000
+    return None
+
+
+def inferred_long_context(canonical):
+    """Whether ``canonical`` runs at 1M by the family rule rather than a pin."""
+    return canonical not in CONTEXT_WINDOWS and context_window(canonical) == 1_000_000
+
+
+def _canonical(model):
+    """The model id ``model`` names. A short name always means its pinned route, whatever the installed Claude Code
+    resolves it to: a chat must never change its model through a restart."""
+    base = _route_base(model.removesuffix('[1m]'))
+    return ALIASES.get(base, base)
+
+
 def native_model(model):
-    base = model.removesuffix('[1m]')
     # A short name that names a pinned route must land on it. `sonnet` does, but `sonnet-5-5` and
     # `sonnet-5.5` do not: they miss ALIASES, so the route is sent to the CLI verbatim and the CLI
     # answers 404. A 404 is a hard failure, so Hermes abandons the provider and falls back.
-    base = _route_base(base)
-    canonical = ALIASES.get(base, base)
-    window = CONTEXT_WINDOWS.get(canonical)
+    canonical = _canonical(model)
+    if inferred_long_context(canonical):
+        # A newer model of a long-context family (no pin): `<id>[1m]` runs at 1M; the plain id is its 200K row, the
+        # user's way out if the API refuses the 1M window for it.
+        return canonical + ('[1m]' if model.endswith('[1m]') else '')
+    window = context_window(canonical)
     if window == 1_000_000:
         return canonical + '[1m]'
     if window == 200_000:
@@ -117,17 +176,53 @@ def names_foreign_model(model):
     return word.rstrip('0123456789') in FOREIGN_FAMILIES or (word[:1] == 'o' and word[1:].isdigit())
 
 
-def accepts_thinking_disable(model):
+def _installed_row(canonical, facts):
+    """The installed CLI's thinking facts for a model the pinned table does not know, else None. For a pinned model
+    (or a family the table marks mandatory-thinking) the table wins: it never sends `disabled` to a model it knows
+    400s on it, whatever a picker row says."""
+    if canonical in CONTEXT_WINDOWS or canonical.startswith(MANDATORY_THINKING) or canonical in NO_ADAPTIVE_THINKING:
+        return None
+    row = ((facts or {}).get('models') or {}).get(canonical)
+    return row if isinstance(row, dict) else None
+
+
+def _effort_row(canonical, facts):
+    row = ((facts or {}).get('models') or {}).get(canonical)
+    return row if isinstance(row, dict) else {}
+
+
+def accepts_thinking_disable(model, facts=None):
     # Same tolerance as supports_adaptive_thinking: an absent model still reaches `model is required`.
-    base = _route_base(model.removesuffix('[1m]')) if isinstance(model, str) else ''
-    return not ALIASES.get(base, base).startswith(MANDATORY_THINKING)
+    canonical = _canonical(model) if isinstance(model, str) else ''
+    row = _installed_row(canonical, facts)
+    if row is not None:
+        return row.get('thinking_off') is True
+    return not canonical.startswith(MANDATORY_THINKING)
 
 
-def supports_adaptive_thinking(model):
+def supports_adaptive_thinking(model, facts=None):
     # Body assembly precedes model validation, so an absent or invalid route answers True
     # and still reaches the existing `model is required` error.
-    base = _route_base(model.removesuffix('[1m]')) if isinstance(model, str) else ''
-    return ALIASES.get(base, base) not in NO_ADAPTIVE_THINKING
+    canonical = _canonical(model) if isinstance(model, str) else ''
+    row = _installed_row(canonical, facts)
+    if row is not None:
+        return row.get('adaptive') is True
+    return canonical not in NO_ADAPTIVE_THINKING
+
+
+EFFORT_ORDER = ('low', 'medium', 'high', 'xhigh', 'max')
+
+
+def supported_effort(model, effort, facts=None):
+    """``effort``, or the highest level the installed CLI lists for this model below it (Opus 4.6 has no
+    `xhigh`). Unchanged when the CLI lists no levels for the model or the level is unknown, and for every pinned
+    model: its request bytes (and with them its session and prompt cache) never depend on the CLI's answer."""
+    canonical = _canonical(model) if isinstance(model, str) else ''
+    levels = None if canonical in CONTEXT_WINDOWS else _effort_row(canonical, facts).get('efforts')
+    if not levels or effort in levels or effort not in EFFORT_ORDER:
+        return effort
+    lower = [level for level in EFFORT_ORDER[:EFFORT_ORDER.index(effort)] if level in levels]
+    return lower[-1] if lower else next((level for level in EFFORT_ORDER if level in levels), effort)
 
 
 MODEL_METADATA = {
@@ -155,3 +250,16 @@ MODEL_CAPABILITIES = {
     for canonical, window in CONTEXT_WINDOWS.items()
     for model_id in _session_ids(canonical)
 }
+
+
+def capabilities(facts=None):
+    """MODEL_CAPABILITIES plus the models the installed CLI's ``facts`` (the process snapshot) list that run at 1M by
+    the family rule (``inferred_long_context``): 1M for the `[1m]` row and 200K for the plain row, as the routes send
+    them, so core's capability lookup reports the window the profile and the route use."""
+    caps = dict(MODEL_CAPABILITIES)
+    # Its ids, whether or not a row carried thinking flags.
+    for model in (facts or {}).get('listed') or (facts or {}).get('models') or ():
+        if inferred_long_context(model):
+            caps[model] = {'supports_vision': True, 'context_window': 200_000}
+            caps[model + '[1m]'] = {'supports_vision': True, 'context_window': 1_000_000}
+    return caps

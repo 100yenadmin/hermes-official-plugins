@@ -29,6 +29,19 @@ def test_error_request_id_is_bounded_and_safe(request_id, expected):
     assert str(error) == 'fixture error' + (f' (request_id={expected})' if expected else '')
 
 
+@pytest.mark.parametrize('text', [
+    'Claude Code 2.1.346 does not support this model. Version 2.1.354 or newer is required.',
+    'API Error: 400 version 2.1.354 or later is required',
+])
+def test_a_too_old_claude_code_says_to_update_it(text):
+    error = directsdk.ClaudeAPIError(text, 400, request_id='req_01')
+    assert str(error) == f'{directsdk.CLI_TOO_OLD_HINT} {text} (request_id=req_01)'
+    assert 'run `claude update`' in str(error)
+    # Only that 400: another status, or another 400, keeps its own words.
+    assert str(directsdk.ClaudeAPIError(text, 500)) == text
+    assert str(directsdk.ClaudeAPIError('max_tokens: too large', 400)) == 'max_tokens: too large'
+
+
 def _native(tmp_path, native_error, create_client=directsdk.Client):
     native = tmp_path / 'native.py'
     native.write_text(FAKE)
