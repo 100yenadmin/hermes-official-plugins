@@ -178,7 +178,14 @@ def test_the_scrub_works_with_the_policy_in_its_new_and_in_its_old_place(monkeyp
     empty.__path__ = []
     monkeypatch.setitem(sys.modules, gone, empty if leftover else None)
     if leftover:
+        class Missing:  # an editable install finds the real submodule whatever `__path__` says
+            @staticmethod
+            def find_spec(name, path=None, target=None):
+                if name == gone + ".local_env_policy":
+                    raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+
         monkeypatch.delitem(sys.modules, gone + ".local_env_policy", raising=False)
+        monkeypatch.setattr(sys, "meta_path", [Missing, *sys.meta_path])
     else:
         monkeypatch.setitem(sys.modules, gone + ".local_env_policy", None)
     env = dict(ALWAYS="a", _FORCE_X="b", INTERNAL="c", OTHER_KEY="d", KEEP="1")
