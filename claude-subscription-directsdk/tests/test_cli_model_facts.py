@@ -1,10 +1,10 @@
 """The installed Claude Code is the source of model facts.
 
-After `claude update` and a Hermes restart a new model is usable: the four family aliases, and thinking-off and
-adaptive-thinking support of models the plugin does not pin, come from the CLI's own ``initialize`` answer
-(recorded per binary by discovery, cli_facts) and are read ONCE per process, so a route and its window never split
-and an older CLI never receives a model id it predates. This fork leaves out upstream's Claude Code updater
-(cli_update) and its tests. Every test drives the plugin as Hermes loads it, through fake CLIs.
+After a Claude Code update, a model-list read and a Hermes restart a new model is usable by its full id: thinking-off
+and adaptive-thinking support and effort levels of models the plugin does not pin come from the CLI's own ``initialize``
+answer (recorded per binary by discovery, cli_facts), read ONCE per process. Unlike upstream, the short names stay on
+the plugin's pinned models whatever the CLI resolves them to, and the Claude Code updater (cli_update) and its tests
+are left out. Every test drives the plugin as Hermes loads it, through fake CLIs.
 """
 import json
 import os
@@ -12,17 +12,16 @@ import shutil
 import sys
 
 from conftest import PLUGIN_NAME, REPO_ROOT
+from model_catalog import ALIASES
 from test_directsdk import FAKE
 
 PICKER = [
     {"value": "default", "resolvedModel": "claude-opus-4-7", "displayName": "Default (recommended)",
      "supportsThinkingOff": False, "supportsAdaptiveThinking": True},
-    # The installed CLI's `opus` is an unpinned model older than the family's newest pin (so: 200K, sent bare).
+    # The installed CLI's `opus` is another model than the plugin's pin: the pin wins.
     {"value": "opus", "resolvedModel": "claude-opus-4-7", "displayName": "Opus 4.7", "supportsThinkingOff": False,
      "supportsAdaptiveThinking": True},
-    # An alias onto an access-gated model is one account's grant, never the family's target.
     {"value": "fable", "resolvedModel": "claude-mythos-5-2", "displayName": "Mythos", "supportsThinkingOff": False},
-    # Only the four family aliases are taken from the CLI.
     {"value": "lyric", "resolvedModel": "claude-lyric-1", "displayName": "Lyric 1", "supportsThinkingOff": True,
      "supportedEffortLevels": ["low", "medium", "high", "max"]},
     # A row contradicting the pinned table: Opus 5.5 400s on `disabled`, so the table wins.
@@ -77,7 +76,7 @@ def _load_plugin(home, monkeypatch):
     return providers.get_provider_profile(PLUGIN_NAME)
 
 
-def test_aliases_follow_the_installed_claude_code_and_stay_frozen_for_the_process(tmp_path, monkeypatch):
+def test_facts_serve_unpinned_models_only_and_stay_frozen_for_the_process(tmp_path, monkeypatch):
     capture = tmp_path / "turn.json"
     body = HEAD + FAKE.replace(
         "assert wire['tools']",
@@ -99,25 +98,32 @@ def test_aliases_follow_the_installed_claude_code_and_stay_frozen_for_the_proces
         run = json.loads(capture.read_text())
         return run["argv"][run["argv"].index("--model") + 1], run["wire"]
 
-    # A process loaded after Claude Code answered: `opus` is the CLI's own model; route, window and capabilities agree.
+    def names(profile):
+        """What each short name means to core's /model, the context window and the capabilities."""
+        return [(name, profile.model_aliases[name], profile.get_model_context_length(name),
+                 profile.model_capabilities[name], profile.model_capabilities.get(name + "[1m]")) for name in ALIASES]
+
+    pinned = names(_load_plugin(home, monkeypatch))
+    # A process loaded after Claude Code answered: the short names still mean the pinned models.
     assert directsdk_setup.discover_models()
     profile = _load_plugin(home, monkeypatch)
+    assert names(profile) == pinned
     client = profile.create_client()
-    assert route(client, "opus")[0] == "claude-opus-4-7"
-    assert profile.get_model_context_length("opus") == 200_000
-    assert profile.model_capabilities["opus"]["context_window"] == 200_000 and "opus[1m]" not in profile.model_capabilities
-    assert route(client, "fable")[0] == "claude-fable-5-2[1m]"  # never onto an access-gated model
-    assert route(client, "lyric")[0] == "lyric"  # not a family alias
-    assert route(client, "default")[0] == "default"  # a picker-only row
+    assert route(client, "opus")[0] == "claude-opus-5-6[1m]"
+    assert route(client, "fable")[0] == "claude-fable-5-2[1m]"
     # The pinned table wins over the row: never `disabled` (this fork keeps a reasoning-off chat step on adaptive).
     assert route(client, "claude-opus-5-5")[1]["thinking"] == {"type": "adaptive", "display": "summarized"}
-    sent, wire = route(client, "claude-lyric-1")  # an unpinned model: the CLI's flags decide
-    assert sent == "claude-lyric-1" and wire["thinking"] == {"type": "disabled"}
-    wire = route(client, "claude-lyric-1", {"enabled": True, "effort": "xhigh"})[1]
-    assert "thinking" not in wire and wire["output_config"] == {"effort": "high"}  # no adaptive, no xhigh
-    # Mid-process, a new answer, a replaced binary and a client on another binary change nothing: route and window
-    # stay paired on the process's first read.
-    monkeypatch.setenv("PICKER", json.dumps([dict(PICKER[1], resolvedModel="claude-opus-5-5")]))
+
+    def lyric(client):
+        """An unpinned model: the CLI's flags decide."""
+        off, on = (route(client, "claude-lyric-1", reasoning) for reasoning in (None, {"enabled": True, "effort": "xhigh"}))
+        assert off[0] == on[0] == "claude-lyric-1"
+        return off[1]["thinking"], on[1].get("thinking"), on[1]["output_config"]["effort"]
+
+    first = ({"type": "disabled"}, None, "high")  # thinking off, no adaptive, no xhigh
+    assert lyric(client) == first
+    # Mid-process, a new answer, a replaced binary and a client on another binary change nothing.
+    monkeypatch.setenv("PICKER", json.dumps([dict(PICKER[3], supportsAdaptiveThinking=True, supportedEffortLevels=["low"])]))
     # A new file for the same path. The .cmd stand-in stays one line: with a second line (even a silent `@rem`) its
     # turns failed on Windows CI (`error_max_turns`); the POSIX one takes a Python comment.
     if os.name == "nt":
@@ -128,22 +134,20 @@ def test_aliases_follow_the_installed_claude_code_and_stay_frozen_for_the_proces
     (tmp_path / "other-claude.py").write_text(body)
     for binary in (None, other):
         assert directsdk_setup.discover_models(command=binary)
-    for current in (client, profile.create_client(), profile.create_client(command=other)):
-        assert route(current, "opus")[0] == "claude-opus-4-7"
-    assert profile.get_model_context_length("opus") == 200_000
-    # The next process reads the new binary's answer.
-    profile = _load_plugin(home, monkeypatch)
-    assert route(profile.create_client(), "opus")[0] == "claude-opus-5-5[1m]"
-    assert profile.get_model_context_length("opus") == profile.model_capabilities["opus[1m]"]["context_window"] == 1_000_000
-    # A malformed alias in the file is ignored (that alias keeps its pinned target) and never breaks the load.
+    for current in (client, profile.create_client(command=other)):
+        assert lyric(current) == first
+    # The next process reads the new binary's answer. A record in upstream's shape, which names a model per short name,
+    # changes no short name either, and a malformed one never breaks the load.
     facts = home / "plugin-data" / "claude-subscription-directsdk" / "claude-code-models.json"
     recorded = json.loads(facts.read_text())
     for entry in recorded["binaries"].values():
-        entry["aliases"] = {"opus": "claude-mythos-5-2", "sonnet": ["claude-sonnet-9"], "haiku": "not a model id"}
+        entry["aliases"] = {"opus": "claude-opus-5-7", "sonnet": ["claude-sonnet-9"], "haiku": "claude-haiku-4-5"}
     facts.write_text(json.dumps(recorded))
     profile = _load_plugin(home, monkeypatch)
+    adaptive = {"type": "adaptive", "display": "summarized"}
+    assert lyric(profile.create_client()) == (adaptive, adaptive, "low")
+    assert names(profile) == pinned
     assert route(profile.create_client(), "opus")[0] == "claude-opus-5-6[1m]"
-    assert profile.get_model_context_length("haiku") == 1_000_000
 
 
 NEW_MODELS = [
@@ -151,7 +155,7 @@ NEW_MODELS = [
     # carry no thinking flags: the model is still listed, and still declared.
     {"value": "claude-opus-5-7[1m]", "resolvedModel": "claude-opus-5-7[1m]", "displayName": "Opus 5.7 (1M context)"},
     {"value": "claude-opus-5-7", "resolvedModel": "claude-opus-5-7", "displayName": "Opus 5.7"},
-    # The installed CLI's `opus` is that model.
+    # The installed CLI's `opus` is that model; the plugin's stays its pin.
     {"value": "opus", "resolvedModel": "claude-opus-5-7", "displayName": "Opus 5.7"},
     # Older unpinned models keep Claude Code's 200K default.
     {"value": "claude-opus-4-7", "resolvedModel": "claude-opus-4-7", "displayName": "Opus 4.7", "supportsThinkingOff": True,
@@ -197,10 +201,10 @@ def test_a_newer_model_of_a_long_context_family_gets_1m_without_a_pin(tmp_path, 
         assert profile.get_model_context_length(older) == 200_000
 
 
-def test_an_inferred_model_is_offered_at_1m_and_at_200k_and_its_alias_defaults_to_1m(tmp_path, monkeypatch):
+def test_an_inferred_model_is_offered_at_1m_and_at_200k_and_no_short_name_moves_to_it(tmp_path, monkeypatch):
     """No negative cache: both rows are offered, so a user whose account or model refuses the 1M window (seeing the
     API's own error) picks the plain 200K row; a pin fixes such an exception for everyone. Route, window and
-    capabilities agree on each row, from the frozen snapshot."""
+    capabilities agree on each row."""
     home, sent = _family_rule_setup(tmp_path, monkeypatch)
     _load_plugin(home, monkeypatch).discover_models()  # records the CLI's answer for the next process
     profile = _load_plugin(home, monkeypatch)
@@ -210,7 +214,7 @@ def test_an_inferred_model_is_offered_at_1m_and_at_200k_and_its_alias_defaults_t
     client = profile.create_client()
     for selection, route, window in (("claude-opus-5-7[1m]", "claude-opus-5-7[1m]", 1_000_000),
                                      ("claude-opus-5-7", "claude-opus-5-7", 200_000),
-                                     ("opus", "claude-opus-5-7[1m]", 1_000_000)):
+                                     ("opus", "claude-opus-5-6[1m]", 1_000_000)):
         assert sent(client, selection) == route
         assert profile.get_model_context_length(selection) == window
         assert profile.model_capabilities[selection]["context_window"] == window

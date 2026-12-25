@@ -1218,6 +1218,27 @@ def test_a_cold_launch_on_a_tool_result_frame_restores_hermes_results(rig):
 NO_SESSION = "import sys\nif '--allowedTools' in sys.argv: print('fixture: session protocol unavailable', flush=True); sys.exit(0)\n" + NATIVE
 
 
+@pytest.mark.parametrize('session', [True, False])
+def test_a_request_starts_only_its_own_native_when_no_model_facts_are_recorded(rig, tmp_path, monkeypatch, session):
+    """Only reading the model list asks Claude Code about its models: a request that finds no record starts no
+    `auth status`, `/usage` or picker process beside its own native, not even in the background."""
+    import directsdk_setup
+    home = tmp_path / 'hermes-home'
+    home.mkdir()
+    monkeypatch.setenv('HERMES_HOME', str(home))
+    monkeypatch.setattr(directsdk_setup, '_snapshot', getattr(directsdk_setup, '_UNSET', None), raising=False)  # a new process
+    client = rig.client()
+    if not session:
+        client.env['CLAUDE_SUBSCRIPTION_DIRECTSDK_SESSION_MODE'] = '0'
+    before = set(threading.enumerate())
+    client.create(model='claude-opus-4-7', messages=[{'role': 'user', 'content': 'hello'}], tools=TOOLS)
+    for thread in set(threading.enumerate()) - before:
+        thread.join(3)  # a background probe has started its process by then; a session's own threads live on
+    starts = [spawn['argv'] for spawn in rig.spawned()]
+    assert [('--max-turns' in argv, '--input-format' in argv) for argv in starts] == [(not session, True)]
+    assert not list(home.rglob('claude-code-models.json'))
+
+
 def no_session_client(rig, tmp_path):
     native = tmp_path / 'no_session.py'
     native.write_text(NO_SESSION)

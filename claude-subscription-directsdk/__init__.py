@@ -32,9 +32,9 @@ logger = logging.getLogger(__name__)
 _found = _resolve(None, os.environ)
 _process_command = 'claude' if _found is None or shutil.which('claude') else _found[0]
 # The first read: this freezes the process's one snapshot (installed_facts), the pinned table when no CLI resolves now.
-# The requests, the context window, the /model aliases and the capabilities below all read it.
+# The requests' thinking and effort rules for unpinned models and the capabilities below read it.
 try:
-    _facts_at_start = _directsdk_setup.installed_facts(refresh=False)
+    _facts_at_start = _directsdk_setup.installed_facts()
 except Exception:  # never fail the provider's registration over the facts file
     _facts_at_start = None
 
@@ -150,13 +150,10 @@ class ClaudeOAuthDirectSDKProfile(ProviderProfile):
     model_metadata = MODEL_METADATA
 
     def get_model_context_length(self, model):
-        # An alias answers for the model the installed Claude Code resolves it to: the process's frozen snapshot, which
-        # the requests read too, so the window and the route always agree (a stat-only read, no spawn).
-        facts = _directsdk_setup.installed_facts(refresh=False)
-        route = native_model(model, facts)
+        route = native_model(model)
         # Pinned, or a newer model of a long-context family (model_catalog.context_window): the route carries [1m].
         pinned = self.model_metadata.get(route, {}).get('context_window') or (
-            context_window(route.removesuffix('[1m]'), facts) if route.endswith('[1m]') else None)
+            context_window(route.removesuffix('[1m]')) if route.endswith('[1m]') else None)
         # Unpinned: behind the relay native Claude Code runs a plain id within its 200K default, and
         # Hermes' own family guess (claude-opus-5-5 -> 1M before it was pinned) would outgrow that.
         # A [1m] id stays unreported: no Hermes guess exceeds the 1M native budget, nor is it promised.
@@ -310,10 +307,7 @@ profile = ClaudeOAuthDirectSDKProfile(
     default_aux_model='claude-sonnet-5[1m]',
     # Access-gated models (Mythos) stay out: an account sees one only when its own picker offers it.
     fallback_models=PICKER_ROUTES,
-    # Core's /model resolves these before the request reaches the plugin, so they follow the installed Claude Code's
-    # own aliases from this process's one snapshot (installed_facts, taken here at import), else the pinned table.
-    model_aliases={alias: native_model(alias, _facts_at_start) for alias in
-                   {**ALIASES, **((_facts_at_start or {}).get('aliases') or {})}},
+    model_aliases={alias: native_model(alias) for alias in ALIASES},
     # A dataclass field (Hermes >= 0.21.4), so a method on the subclass would be shadowed by its None default.
     classify_api_error=classify_api_error,
 )

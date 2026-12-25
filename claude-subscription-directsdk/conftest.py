@@ -53,8 +53,6 @@ def _run_as_on_a_machine_without_claude_code():
     # for a pytest run from inside it. A test that needs one sets it.
     for name in [name for name in os.environ if name.startswith(("CLAUDE", "ANTHROPIC_"))]:
         del os.environ[name]
-    # No background model-facts refresh from the suite's fake CLIs; a test of it unsets this.
-    os.environ["_CLAUDE_DIRECTSDK_NO_BACKGROUND"] = "1"
     homes = {name: os.environ.get(name, "") for name in ("HOME", "USERPROFILE")}
     scratch = tempfile.mkdtemp(prefix="directsdk-tests-")
     atexit.register(shutil.rmtree, scratch, ignore_errors=True)  # before core is imported, so after its exit handlers

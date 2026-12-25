@@ -74,19 +74,8 @@ def _route_base(base):
     return base
 
 
-# The family aliases whose target the installed Claude Code decides (cli_facts); every other short name is pinned.
-FAMILY_ALIASES = ('opus', 'sonnet', 'haiku', 'fable')
-# What a Claude model id the CLI resolves an alias to looks like (`claude-opus-5-5`, `claude-haiku-4-5-20251001`).
+# What a Claude model id looks like (`claude-opus-5-5`, `claude-haiku-4-5-20251001`).
 CLAUDE_MODEL_ID = re.compile(r'claude-[a-z0-9]+(?:-[a-z0-9]+)*')
-
-
-def family_target(alias, facts):
-    """The model the installed CLI's ``facts`` resolve a family ``alias`` to, or None (not a family alias, not a
-    Claude model id, or an access-gated model: those keep the pinned target)."""
-    target = ((facts or {}).get('aliases') or {}).get(alias) if alias in FAMILY_ALIASES else None
-    if not isinstance(target, str) or not CLAUDE_MODEL_ID.fullmatch(target) or target in ACCESS_GATED:
-        return None
-    return target
 
 
 # `claude-<family>-<major>[-<minor>][-<yyyymmdd>]`: `claude-opus-5-5`, `claude-opus-5`, `claude-haiku-4-5-20251001`.
@@ -112,13 +101,13 @@ def _newest_pinned():
 NEWEST_PINNED = _newest_pinned()
 
 
-def context_window(canonical, facts=None):
+def context_window(canonical):
     """The window a canonical model id runs at, or None for Claude Code's 200K default.
 
     The pinned window; else, for a model the table does not pin, 1M when its family's newest pinned model is 1M
     and it is at least as new (a new Opus, Sonnet, Fable or Mythos is long-context like the one before it, so it
     needs no pin). Older unpinned models (Opus 4.6 in the picker) and families whose newest pinned model is 200K
-    keep the default. ``facts`` is accepted for symmetry with the other lookups; the rule reads only the table."""
+    keep the default."""
     if canonical in CONTEXT_WINDOWS:
         return CONTEXT_WINDOWS[canonical]
     parsed = _family_version(canonical)
@@ -128,39 +117,34 @@ def context_window(canonical, facts=None):
     return None
 
 
-def inferred_long_context(canonical, facts=None):
+def inferred_long_context(canonical):
     """Whether ``canonical`` runs at 1M by the family rule rather than a pin."""
-    return canonical not in CONTEXT_WINDOWS and context_window(canonical, facts) == 1_000_000
+    return canonical not in CONTEXT_WINDOWS and context_window(canonical) == 1_000_000
 
 
-def _canonical(model, facts=None):
-    """The model id ``model`` names: a family alias follows the installed Claude Code (``facts``, see cli_facts)
-    when it has answered for that alias (never onto an access-gated model), else the pinned ALIASES."""
+def _canonical(model):
+    """The model id ``model`` names. A short name always means its pinned route, whatever the installed Claude Code
+    resolves it to: a chat must never change its model through a restart."""
     base = _route_base(model.removesuffix('[1m]'))
-    target = family_target(base, facts)
-    return target or ALIASES.get(base, base), target is not None
+    return ALIASES.get(base, base)
 
 
-def native_model(model, facts=None):
+def native_model(model):
     # A short name that names a pinned route must land on it. `sonnet` does, but `sonnet-5-5` and
     # `sonnet-5.5` do not: they miss ALIASES, so the route is sent to the CLI verbatim and the CLI
     # answers 404. A 404 is a hard failure, so Hermes abandons the provider and falls back.
-    # An alias goes where the installed CLI resolves it (an older CLI never gets a model it predates).
-    canonical, from_cli = _canonical(model, facts)
-    if inferred_long_context(canonical, facts):
-        # A newer model of a long-context family (no pin): its [1m] row, `<id>[1m]` and a family alias resolving to it
-        # run at 1M; the plain id is its 200K row, the user's way out if the API refuses the 1M window for it.
-        return canonical + ('[1m]' if model.endswith('[1m]') or from_cli else '')
-    window = context_window(canonical, facts)
+    canonical = _canonical(model)
+    if inferred_long_context(canonical):
+        # A newer model of a long-context family (no pin): `<id>[1m]` runs at 1M; the plain id is its 200K row, the
+        # user's way out if the API refuses the 1M window for it.
+        return canonical + ('[1m]' if model.endswith('[1m]') else '')
+    window = context_window(canonical)
     if window == 1_000_000:
         return canonical + '[1m]'
     if window == 200_000:
         if model.endswith('[1m]'):
             raise ValueError('Haiku 4.5 does not support a 1M context window')
         return canonical
-    if from_cli:
-        # An unpinned model the CLI's alias names: sent bare (200K) unless the caller asked for [1m] itself.
-        return canonical + ('[1m]' if model.endswith('[1m]') else '')
     return model
 
 
@@ -209,7 +193,7 @@ def _effort_row(canonical, facts):
 
 def accepts_thinking_disable(model, facts=None):
     # Same tolerance as supports_adaptive_thinking: an absent model still reaches `model is required`.
-    canonical = _canonical(model, facts)[0] if isinstance(model, str) else ''
+    canonical = _canonical(model) if isinstance(model, str) else ''
     row = _installed_row(canonical, facts)
     if row is not None:
         return row.get('thinking_off') is True
@@ -219,7 +203,7 @@ def accepts_thinking_disable(model, facts=None):
 def supports_adaptive_thinking(model, facts=None):
     # Body assembly precedes model validation, so an absent or invalid route answers True
     # and still reaches the existing `model is required` error.
-    canonical = _canonical(model, facts)[0] if isinstance(model, str) else ''
+    canonical = _canonical(model) if isinstance(model, str) else ''
     row = _installed_row(canonical, facts)
     if row is not None:
         return row.get('adaptive') is True
@@ -233,7 +217,7 @@ def supported_effort(model, effort, facts=None):
     """``effort``, or the highest level the installed CLI lists for this model below it (Opus 4.6 has no
     `xhigh`). Unchanged when the CLI lists no levels for the model or the level is unknown, and for every pinned
     model: its request bytes (and with them its session and prompt cache) never depend on the CLI's answer."""
-    canonical = _canonical(model, facts)[0] if isinstance(model, str) else ''
+    canonical = _canonical(model) if isinstance(model, str) else ''
     levels = None if canonical in CONTEXT_WINDOWS else _effort_row(canonical, facts).get('efforts')
     if not levels or effort in levels or effort not in EFFORT_ORDER:
         return effort
@@ -269,26 +253,13 @@ MODEL_CAPABILITIES = {
 
 
 def capabilities(facts=None):
-    """MODEL_CAPABILITIES as the installed CLI's ``facts`` (the process snapshot) resolve the family aliases and list
-    its models, so core's capability lookup reports the window the profile and the route use. An alias landing on a
-    pinned model or on an inferred long-context one (``inferred_long_context``) reports that model's 1M (or pinned)
-    window for `opus` and `opus[1m]`; one landing on any other unpinned model reports 200K for `opus` and nothing for
-    `opus[1m]`. A listed inferred model reports 1M for its `[1m]` row and 200K for its plain row."""
+    """MODEL_CAPABILITIES plus the models the installed CLI's ``facts`` (the process snapshot) list that run at 1M by
+    the family rule (``inferred_long_context``): 1M for the `[1m]` row and 200K for the plain row, as the routes send
+    them, so core's capability lookup reports the window the profile and the route use."""
     caps = dict(MODEL_CAPABILITIES)
-    # A model the CLI lists (its ids, whether or not its row carried thinking flags) that runs at 1M by the family
-    # rule: its [1m] row at 1M, its plain row at 200K, as the routes send them.
+    # Its ids, whether or not a row carried thinking flags.
     for model in (facts or {}).get('listed') or (facts or {}).get('models') or ():
-        if inferred_long_context(model, facts):
+        if inferred_long_context(model):
             caps[model] = {'supports_vision': True, 'context_window': 200_000}
             caps[model + '[1m]'] = {'supports_vision': True, 'context_window': 1_000_000}
-    for alias in FAMILY_ALIASES:
-        target = family_target(alias, facts)
-        if target is None:
-            continue
-        caps.pop(alias, None)
-        caps.pop(alias + '[1m]', None)
-        window = context_window(target, facts)
-        caps[alias] = {'supports_vision': True, 'context_window': window or 200_000}
-        if window == 1_000_000:
-            caps[alias + '[1m]'] = {'supports_vision': True, 'context_window': window}
     return caps

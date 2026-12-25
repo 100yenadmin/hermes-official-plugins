@@ -1,13 +1,12 @@
 """What the installed Claude Code says about its own models, kept per binary.
 
 Claude Code's zero-inference ``initialize`` handshake lists each model it runs with the facts the plugin otherwise
-pins by hand: which model a family alias (``opus``, ``sonnet``, ...) resolves to, whether thinking can be turned off
-(``supportsThinkingOff``), whether adaptive thinking is accepted (``supportsAdaptiveThinking``) and which effort
-levels apply. These depend on the CLI version, not the account, so discovery records them here keyed by the binary only (real
-path, mtime, size, as ``_cli_versions`` is); a process reads them once (``installed_facts``), so after `claude update`
-and a restart a new model's alias and thinking policy are right and an older CLI never gets a model id it predates.
-The request path only reads this file; the pinned table in ``model_catalog`` stays the fallback and still
-supplies the 1M windows.
+pins by hand: whether thinking can be turned off (``supportsThinkingOff``), whether adaptive thinking is accepted
+(``supportsAdaptiveThinking``) and which effort levels apply. These depend on the CLI version, not the account, so
+reading the model list (discovery) records them here keyed by the binary only (real path, mtime, size, as
+``_cli_versions`` is); a process reads them once (``installed_facts``), so after a Claude Code update, a model-list read
+and a restart a new model's policy is right. The request path only reads this file; the pinned table in
+``model_catalog`` decides every short name (`opus`, ...) and every model it pins.
 """
 import json
 import os
@@ -17,13 +16,13 @@ from contextlib import suppress
 from pathlib import Path
 
 try:
-    from .model_catalog import CLAUDE_MODEL_ID, FAMILY_ALIASES, family_target
+    from .model_catalog import CLAUDE_MODEL_ID
 except ImportError:
-    from model_catalog import CLAUDE_MODEL_ID, FAMILY_ALIASES, family_target
+    from model_catalog import CLAUDE_MODEL_ID
 
 FILE_NAME = 'claude-code-models.json'
 # Rows the CLI answers for a picker entry rather than a model (`default`, `best`): they reach the facts only through
-# the model they resolve to, never as an alias.
+# the model they resolve to.
 _PICKER_ONLY = frozenset({'default', 'best'})
 _KEEP = 8  # binaries remembered per Hermes home: an update leaves the old identity behind
 _cache = {}  # file path -> ((mtime_ns, size), entries)
@@ -81,24 +80,20 @@ def identity(resolved):
 def from_picker(rows, version=None):
     """The facts in one ``initialize`` answer's ``models`` rows.
 
-    ``aliases`` maps the four family aliases (``FAMILY_ALIASES``) to the model this CLI version resolves them to
-    (``opus`` -> ``claude-opus-5-5``); any other alias row is ignored, and an alias never names an access-gated model
-    (granted per organization, so the answer would be one account's). ``models`` holds each model's
-    thinking facts. A row without ``supportsThinkingOff`` says nothing about thinking, so its model keeps the pinned
-    policy; on a row that has it, an absent ``supportsAdaptiveThinking`` means no adaptive thinking (Haiku 4.5)."""
-    aliases, models, listed = {}, {}, []
+    ``models`` holds each model's thinking facts and ``listed`` every model id. Which model an alias row (``opus``)
+    resolves to is not kept: short names are pinned. A row without ``supportsThinkingOff`` says nothing about
+    thinking, so its model keeps the default policy; on a row that has it, an absent ``supportsAdaptiveThinking``
+    means no adaptive thinking (Haiku 4.5)."""
+    models, listed = {}, []
     rows = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
     # A model's own row (`opus`, `claude-opus-4-6`) before a picker-only row naming it (`default`).
     rows.sort(key=lambda row: str(row.get('value') or '').removesuffix('[1m]') in _PICKER_ONLY)
     for row in rows:
         resolved = str(row.get('resolvedModel') or '').removesuffix('[1m]')
-        value = str(row.get('value') or '').removesuffix('[1m]')
         if not resolved:
             continue
         if CLAUDE_MODEL_ID.fullmatch(resolved) and resolved not in listed:
             listed.append(resolved)  # every model the CLI announces, thinking flags or not
-        if value in FAMILY_ALIASES and family_target(value, {'aliases': {value: resolved}}) is not None:
-            aliases.setdefault(value, resolved)
         levels = row.get('supportedEffortLevels')
         if resolved in models and models[resolved]['efforts'] is None and isinstance(levels, list) and levels:
             models[resolved]['efforts'] = [str(level) for level in levels]  # a later row naming the model fills it in
@@ -108,7 +103,7 @@ def from_picker(rows, version=None):
                 'adaptive': row.get('supportsAdaptiveThinking') is True,
                 'efforts': [str(level) for level in levels] if isinstance(levels, list) and levels else None,
             }
-    return {'claude_code_version': version, 'aliases': aliases, 'models': models, 'listed': listed}
+    return {'claude_code_version': version, 'models': models, 'listed': listed}
 
 
 def _read(path):
@@ -138,13 +133,8 @@ def load(resolved):
     facts = _read(folder / FILE_NAME).get(key) if folder else None
     if not _well_formed(facts):
         return None
-    # Only the four family aliases, each onto a Claude model id that is not access-gated; any other alias (a hand
-    # edit, another version's shape) is dropped and that alias keeps its pinned target.
-    aliases = facts.get('aliases') if isinstance(facts.get('aliases'), dict) else {}
     listed = facts.get('listed') if isinstance(facts.get('listed'), list) else []
-    return {**facts, 'aliases': {alias: aliases[alias] for alias in FAMILY_ALIASES
-                                 if family_target(alias, {'aliases': aliases}) is not None},
-            'listed': [model for model in listed if isinstance(model, str) and CLAUDE_MODEL_ID.fullmatch(model)]}
+    return {**facts, 'listed': [model for model in listed if isinstance(model, str) and CLAUDE_MODEL_ID.fullmatch(model)]}
 
 
 def _well_formed(facts):

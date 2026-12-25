@@ -2,10 +2,14 @@
 
 ## [Unreleased]
 
-- The installed Claude Code decides which models exist (upstream 0.5.8 and 0.5.10). The plugin records what Claude Code says about its models (its zero-inference `initialize` answer, per installed binary). The `opus`, `sonnet`, `haiku` and `fable` aliases follow it, never onto an organization-gated model, and so do the thinking policy and effort levels of models the plugin does not pin. A process reads the answer once, when it loads the plugin, and session mode, per-call mode, the context window and `/model` all use that one answer, so a live conversation never changes its request or its session. The pinned table is the fallback until Claude Code has answered.
-- A new model of a family whose newest pinned model is 1M, and at least that new, needs no pin: it is listed as a `[1m]` row at 1M and a plain row at 200K, and a family alias resolving to it runs at 1M.
+- New models work without a plugin release (upstream 0.5.8 and 0.5.10). When Hermes reads the model list, the plugin records what Claude Code says about its models (its zero-inference `initialize` answer, per installed binary). The thinking policy and effort levels of models the plugin does not pin follow that record. A process reads it once, when it loads the plugin, so a live conversation never changes its request or its session.
+- A new model of a family whose newest pinned model is 1M, and at least that new, needs no pin: it is listed as a `[1m]` row at 1M and a plain row at 200K.
 - A model refused because Claude Code is too old now says to run `claude update`.
-- **Different from upstream:** the plugin never updates Claude Code (upstream's background `claude update` and npm install are left out), and a pinned model's effort is sent as asked whatever levels Claude Code lists, so its request bytes and session identity are the same with and without Claude Code's answer.
+- **Different from upstream:**
+  - The short names (`opus`, `sonnet`, `haiku`, `fable` and the rest) always mean the plugin's pinned model. Upstream lets the installed Claude Code decide them, so a chat could change its model through a restart.
+  - A pinned model's effort is sent as asked, whatever levels Claude Code lists, so its request bytes and session identity never depend on the record.
+  - A request never starts Claude Code to fill a missing record; only reading the model list does.
+  - The plugin never updates Claude Code: upstream's background `claude update` and npm install are left out.
 
 ## [0.5.7+session.26] - Unreleased
 
