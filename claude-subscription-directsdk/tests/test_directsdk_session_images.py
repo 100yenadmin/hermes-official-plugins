@@ -21,8 +21,9 @@ def jpeg(width=8, height=6):
 DATA, OTHER = png(), jpeg()
 PLAIN = "    if not force and size <= int("
 # Native keeps an MCP image as an API image block. FAKE_IMAGE_RESIZE stands in for a native that recompresses it.
+# FAKE_IMAGE_TURNED swaps the blocks' order in native's copy.
 KEEPS = """    if any(b['type'] == 'image' for b in result['content']):
-        return [b if b['type'] == 'text' else {'type':'image','source':{'type':'base64','media_type':b['mimeType'],'data':os.environ.get('FAKE_IMAGE_RESIZE') or b['data']}} for b in result['content']]
+        return [b if b['type'] == 'text' else {'type':'image','source':{'type':'base64','media_type':b['mimeType'],'data':os.environ.get('FAKE_IMAGE_RESIZE') or b['data']}} for b in (result['content'][::-1] if os.environ.get('FAKE_IMAGE_TURNED') else result['content'])]
 """
 
 
@@ -67,6 +68,8 @@ def test_an_image_result_keeps_the_native_and_a_replay_sends_the_same_blocks(rig
     assert live == [directsdk.content_blocks(content)] * len(ids)
     messages += [as_history(second), {'role': 'user', 'content': 'hello'}]
     assert mode(step(rig.client(), messages)) == 'reused'
+    # Native's own copy, no longer the newest row, which the relay would have repaired.
+    assert [bare(sent(rig.upstream.bodies[-1], i)) for i in ids] == live
     directsdk._session_shutdown()
     messages[-1] = {'role': 'user', 'content': 'hello again'}
     step(rig.client(), messages)
@@ -74,15 +77,18 @@ def test_an_image_result_keeps_the_native_and_a_replay_sends_the_same_blocks(rig
     assert [bare(sent(rig.upstream.bodies[-1], i)) for i in ids] == live
 
 
-def test_an_image_native_changed_is_answered_then_replayed(rig):
+@pytest.mark.parametrize('change, value', [('FAKE_IMAGE_RESIZE', OTHER), ('FAKE_IMAGE_TURNED', '1')])
+def test_an_image_native_changed_is_answered_then_replayed(rig, caplog, change, value):
+    caplog.set_level('INFO', logger=directsdk._session_log.name)
     client = rig.client()
-    client.env['FAKE_IMAGE_RESIZE'] = OTHER
+    client.env[change] = value
     messages = [{'role': 'user', 'content': 'call probe in parallel'}]
     first = step(client, messages)
     messages.append(as_history(first))
-    messages += [{'role': 'tool', 'tool_call_id': c.id, 'content': [picture()]} for c in first.choices[0].message.tool_calls]
+    messages += [{'role': 'tool', 'tool_call_id': c.id, 'content': [{'type': 'text', 'text': 'Screenshot:'}, picture()]} for c in first.choices[0].message.tool_calls]
     second = step(client, messages)
     assert second.choices[0].message.content
+    assert any('reason=native-rewrote-tool-result' in r.getMessage() for r in caplog.records)
     messages += [as_history(second), {'role': 'user', 'content': 'hello'}]
     assert mode(step(client, messages)) != 'reused' and len(rig.spawned()) == 2
 
@@ -99,6 +105,10 @@ def test_an_image_native_changed_is_answered_then_replayed(rig):
     ({}, [picture(png(extra=450_000))]),
     ({}, [picture(), picture(png(1991, 10))]),
     ({}, [{'type': 'document', 'source': {'type': 'base64', 'media_type': 'application/pdf', 'data': DATA}}]),
+    ({}, [{'type': 'text', 'text': 'a'}, {'type': 'text', 'text': 'b'}, picture()]),
+    ({}, [{'type': 'text', 'text': 'only text'}]),
+    ({}, [{'type': 'text', 'text': 5}, picture()]),
+    ({}, [{'type': 'image', 'source': 'abc'}]),
     ({}, [])])
 def test_what_native_could_not_keep_is_not_handed_to_it(extra, content):
     assert directsdk._mcp_content({'role': 'tool', 'tool_call_id': 'a', 'content': content, **extra}) is None
@@ -113,3 +123,19 @@ def test_images_up_to_the_measured_size_are_handed_over():
     for source in (picture(png(1990, 1200)), picture(jpeg(1200, 1990), 'image/jpeg'), picture(png(extra=440_000))):
         (block,) = directsdk._mcp_content({'content': [source]})
         assert block['type'] == 'image' and source['image_url']['url'].endswith(block['data'])
+
+
+def test_a_text_and_an_image_in_one_round_reach_their_own_calls(rig):
+    messages, ids = call(rig)
+    assert len(ids) == 2
+    messages += [{'role': 'tool', 'tool_call_id': ids[0], 'content': 'PLAIN'}, {'role': 'tool', 'tool_call_id': ids[1], 'content': [picture()]}]
+    assert mode(step(rig.client(), messages)) == 'reused' and len(rig.spawned()) == 1
+    body = rig.upstream.bodies[-1]
+    assert directsdk._native_text(sent(body, ids[0])) == 'PLAIN' and bare(sent(body, ids[1])) == directsdk.content_blocks([picture()])
+
+
+def test_native_copies_are_compared_block_by_block():
+    text, image = {'type': 'text', 'text': 'a'}, directsdk.content_blocks([picture()])[0]
+    same = directsdk._kept_as_sent
+    assert same([text, dict(image, cache_control={'type': 'ephemeral'}), {'type': 'text', 'text': 'reminder'}], [text, image])
+    assert not any(same(kept, [text, image]) for kept in (None, 'a', [], [image, text], [text], [text, image, image]))

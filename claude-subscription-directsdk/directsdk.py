@@ -1959,8 +1959,10 @@ class Client:
                 raise ClaudeAPIError('Native API error: ' + (native_error or str(final.get('subtype'))), NATIVE_ERROR_STATUS.get(str(native_error_code)))
             # Native persisted or truncated a result it got over MCP: its history keeps that rewrite, so answer, then replay
             # next step. Intact results in another order are unrestored too, and keep the session.
-            lossy = bool(admission.unrestored) and any(not _native_text(kept).startswith(_native_text(replayed[i])) or _images(kept) != _images(replayed[i])
-                                                          for i, kept in rewritten.items())
+            # A result with images is compared whatever the relay restored: it repairs only the newest row, and native
+            # would send its own copy from the next request on.
+            lossy = (any(not _kept_as_sent(rewritten.get(i), sent) for i, sent in replayed.items() if _images(sent))
+                     or bool(admission.unrestored) and any(not _native_text(kept).startswith(_native_text(replayed[i])) for i, kept in rewritten.items()))
             poisoned = poisoned or lossy
             # The relay dropped a call cut off mid-argument (finish length), but native's transcript keeps it, where it
             # would reach the API with no tool_result: answer, then replay Hermes' history next step.
@@ -2460,8 +2462,16 @@ def _gen_fields(body):
 
 
 def _images(content):
-    """The image sources of a tool result's content, in order."""
-    return [b.get('source') for b in content if isinstance(b, dict) and b.get('type') == 'image'] if isinstance(content, list) else []
+    """The image blocks of a tool result's content, in order."""
+    return [b for b in content if isinstance(b, dict) and b.get('type') == 'image'] if isinstance(content, list) else []
+
+
+def _kept_as_sent(kept, sent):
+    """Native's own copy of a tool result holds exactly the blocks a replay would send; only text may follow them."""
+    def plain(blocks):
+        return [{k: v for k, v in b.items() if k != 'cache_control'} if isinstance(b, dict) else b for b in blocks]
+    return (isinstance(kept, list) and plain(kept[:len(sent)]) == plain(sent)
+            and all(isinstance(b, dict) and b.get('type') == 'text' for b in kept[len(sent):]))
 
 
 # Native keeps an MCP image byte for byte only up to a size; past it, it recompresses (Claude Code 2.1.355, measured with
@@ -2510,16 +2520,18 @@ def _mcp_content(message):
         return None
     out = []
     for block in blocks:
-        source = block.get('source') or {}
-        if block.get('type') == 'text' and block.get('text') and set(block) == {'type', 'text'}:
+        source = block.get('source')
+        if block.get('type') == 'text' and set(block) == {'type', 'text'} and isinstance(block['text'], str) and block['text']:
+            if out and out[-1]['type'] == 'text':
+                return None  # native may join them, a replay does not
             out.append({'type': 'text', 'text': block['text']})
-        elif (block.get('type') == 'image' and set(block) == {'type', 'source'} and source.get('type') == 'base64'
+        elif (block.get('type') == 'image' and set(block) == {'type', 'source'} and isinstance(source, dict) and source.get('type') == 'base64'
               and isinstance(source.get('data'), str) and len(source['data']) <= SESSION_IMAGE_CHARS
               and 0 < (_side(source) or 0) <= SESSION_IMAGE_SIDE):
             out.append({'type': 'image', 'data': source['data'], 'mimeType': source['media_type']})
         else:
             return None
-    return out or None
+    return out if _images(blocks) else None  # a list of text alone is replayed, as before
 
 
 def _result_text(message):
@@ -2730,7 +2742,7 @@ def _divergence(consumed, keys, messages, expect, why):
         want = 'user' if expect == 'user' else f'tools:{len(expect or ())}'
         got = ','.join(sorted({str(m.get('role')) for m in tail})) or 'none'
         matched = 0 if expect == 'user' else len(ids & set(expect or ()))
-        # Tool results a native cannot take over its MCP answer (list content, such as a screenshot): replayed instead.
+        # Tool results with list content (a screenshot, say): replayed unless ``_mcp_content`` can hand them over.
         nonstr = sum(1 for m in tail if m.get('role') == 'tool' and not isinstance(m.get('content'), str))
         return (f'why=suffix at={n} consumed={n} request={len(keys)} expect={want} got={got}:{len(tail)} '
                 f'matched_ids={matched} hash=-/{_short_hash(keys[n] if n < len(keys) else None)} nonstr={nonstr}')
