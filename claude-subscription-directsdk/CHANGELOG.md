@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - Session mode: a tool result with small PNG or JPEG images goes to the live native instead of starting a new one. Larger images, other list content and any image native changed are replayed as before.
+- Hermes' other secrets stay out of Claude Code once Hermes drops the old name of its rules (`tools.environments`): they are read from their new place (`terminal_backends`), on older versions still from the old one.
 
 ## [0.5.7+session.26] - Unreleased
 

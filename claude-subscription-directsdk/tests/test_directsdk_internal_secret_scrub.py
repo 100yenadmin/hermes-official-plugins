@@ -4,7 +4,7 @@ Hermes loads the launch profile's ``.env`` into its process, and a multiplexed g
 profile from it: any other credential in that environment - a custom endpoint's ``key_env``,
 ``HERMES_CUSTOM_*`` keys, ``GATEWAY_RELAY_*`` auth, Tier-1 infrastructure tokens, other providers'
 keys - would reach every child this plugin spawns. The turn and setup spawn paths scrub with core's
-subprocess rules (``tools/environments/local_env_policy.py``); only an explicit ``Client(env=...)``
+subprocess rules (``terminal_backends/local_env_policy.py``); only an explicit ``Client(env=...)``
 fixture keeps its values. The tests inspect the fake CLI environment or the pre-spawn guards.
 """
 import logging
@@ -147,11 +147,49 @@ def test_provider_key_overlap_refuses_setup_and_per_call_turn(profile, monkeypat
         client.close()
 
 
+POLICY = dict(_ALWAYS_STRIP_FOLDED=frozenset({"ALWAYS"}), _HERMES_PROVIDER_ENV_FORCE_PREFIX="_FORCE_", _home_declared_key_env=frozenset,
+              _registry_adapter_secret_env=frozenset, _is_hermes_internal_secret=lambda key: key == "INTERNAL",
+              _is_provider_env_blocklisted=lambda key, registered: key == "OTHER_KEY")
+
+
+def _without(monkeypatch, *names):
+    for name in names:
+        package, _, module = name.rpartition(".")
+        monkeypatch.setitem(sys.modules, name, None)
+        if package in sys.modules:
+            monkeypatch.delattr(sys.modules[package], module, raising=False)
+
+
+@pytest.mark.parametrize("home, gone, leftover", [
+    ("terminal_backends", "tools.environments", False), ("tools.environments", "terminal_backends", False),
+    # A downgraded checkout can keep an empty `terminal_backends/` folder, which imports as a package without the module.
+    ("tools.environments", "terminal_backends", True)])
+def test_the_scrub_works_with_the_policy_in_its_new_and_in_its_old_place(monkeypatch, home, gone, leftover):
+    """Hermes moved the module to ``terminal_backends``; the old name is a redirect that will go."""
+    import types
+    import directsdk_setup
+
+    package, policy = types.ModuleType(home), types.ModuleType(home + ".local_env_policy")
+    vars(policy).update(POLICY)
+    package.local_env_policy, package.__path__ = policy, []
+    monkeypatch.setitem(sys.modules, home, package)
+    monkeypatch.setitem(sys.modules, home + ".local_env_policy", policy)
+    empty = types.ModuleType(gone)
+    empty.__path__ = []
+    monkeypatch.setitem(sys.modules, gone, empty if leftover else None)
+    if leftover:
+        monkeypatch.delitem(sys.modules, gone + ".local_env_policy", raising=False)
+    else:
+        monkeypatch.setitem(sys.modules, gone + ".local_env_policy", None)
+    env = dict(ALWAYS="a", _FORCE_X="b", INTERNAL="c", OTHER_KEY="d", KEEP="1")
+    assert directsdk_setup.scrub_hermes_internal_env(env) == {"KEEP": "1"}
+
+
 def test_without_the_core_policy_module_the_env_passes_through(monkeypatch, caplog):
     """A core without the spawn-policy module keeps today's behavior instead of failing the spawn."""
     import directsdk_setup
 
-    monkeypatch.setitem(sys.modules, "tools.environments.local_env_policy", None)
+    _without(monkeypatch, "terminal_backends.local_env_policy", "tools.environments.local_env_policy")
     monkeypatch.setattr(directsdk_setup, "_scrub_unavailable_logged", False)
     env = dict(HERMES_CUSTOM_X_API_KEY="hx", OPENAI_API_KEY="oak", KEEP="1")
     with caplog.at_level(logging.WARNING):

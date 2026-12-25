@@ -281,7 +281,7 @@ BACKEND_SWITCHES = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE
 API_CREDENTIAL_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_FOUNDRY_API_KEY")
 # A secret source's bootstrap token (`secrets.onepassword` reads `OP_SERVICE_ACCOUNT_TOKEN`, `secrets.bitwarden`
 # `BWS_ACCESS_TOKEN`) unlocks every other secret in the vault. Core keeps it out of every child it spawns
-# (Tier 1 in `tools/environments/local_env_policy.py`); this plugin builds its child env from `os.environ`
+# (Tier 1 in `terminal_backends/local_env_policy.py`); this plugin builds its child env from `os.environ`
 # itself, so it drops the same names. Claude Code never reads them. The names stay listed for a core
 # without the secret-source registry.
 SECRET_SOURCE_BOOTSTRAP_ENV = ("OP_SERVICE_ACCOUNT_TOKEN", "BWS_ACCESS_TOKEN")
@@ -316,7 +316,7 @@ def scrub_hermes_internal_env(env, keep=()):
     ``key_env``, ``HERMES_CUSTOM_*``/``HERMES_PROVIDER_*`` keys, ``GATEWAY_RELAY_*`` auth, Tier-1
     infrastructure and other-provider credentials - would reach every child this plugin spawns.
     The child needs none of it: its login, PATH/HOME, proxy and CA settings and the plugin's own
-    flags all pass. The rules are core's spawn policy (``tools/environments/local_env_policy.py``);
+    flags all pass. The rules are core's spawn policy (``terminal_backends/local_env_policy.py``);
     on a core without that module the environment passes unchanged. ``keep`` names (case-folded)
     survive the scrub: the setup probe's ``_first_party`` gate reads the inherited backend
     overrides off the child, so a probe keeps those and the relay replaces the base URL.
@@ -324,10 +324,15 @@ def scrub_hermes_internal_env(env, keep=()):
     login selection so scrubbing it cannot silently choose a different account.
     """
     try:
-        from tools.environments.local_env_policy import (
-            _ALWAYS_STRIP_FOLDED, _HERMES_PROVIDER_ENV_FORCE_PREFIX, _home_declared_key_env,
-            _is_hermes_internal_secret, _is_provider_env_blocklisted, _registry_adapter_secret_env)
-    except ImportError as error:
+        try:
+            from terminal_backends import local_env_policy as policy
+        except ImportError:  # an older core; newer ones only redirect this name, and will drop it
+            from tools.environments import local_env_policy as policy
+        (_ALWAYS_STRIP_FOLDED, _HERMES_PROVIDER_ENV_FORCE_PREFIX, _home_declared_key_env, _is_hermes_internal_secret,
+         _is_provider_env_blocklisted, _registry_adapter_secret_env) = (
+            policy._ALWAYS_STRIP_FOLDED, policy._HERMES_PROVIDER_ENV_FORCE_PREFIX, policy._home_declared_key_env,
+            policy._is_hermes_internal_secret, policy._is_provider_env_blocklisted, policy._registry_adapter_secret_env)
+    except (ImportError, AttributeError) as error:
         # These names are core internals, not the plugin API: a core rename must not turn the scrub off unseen.
         global _scrub_unavailable_logged
         if not _scrub_unavailable_logged:
