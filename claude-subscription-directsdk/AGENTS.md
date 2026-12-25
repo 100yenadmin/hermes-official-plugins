@@ -72,7 +72,15 @@ window and which plans include it; the model table for the minimum CLI version).
 6. Bump `plugin.yaml` `version` when a route changes; a pin bump alone does not surface in
    `hermes plugins list`.
 
-## Pin bump: a fix on main reaches nobody until the catalog moves
+## This fork (`eva/session-main`)
+
+- **Installs go through the Plugin Manager's install gate,** pinned to a commit of this branch. The catalog pin below is
+  for the upstream plugin; merging here moves no catalog and opens no hermes-agent PR.
+- **Pin a new model before long chats run on it.** An unpinned model works, but its effort and thinking rules come from
+  the recorded answer of Claude Code, so its requests can change form at a restart, and the whole chat is written into
+  the cache once more. Measure its image limits too (`evals/directsdk_image_limits.py`).
+
+## Pin bump (upstream): a fix on main reaches nobody until the catalog moves
 
 `hermes plugins update claude-subscription-directsdk` follows the pin in
 `NousResearch/hermes-agent:plugin-catalog/claude-subscription-directsdk.yaml`, not this repo's
