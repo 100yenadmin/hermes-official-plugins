@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import base64
 import copy
 from collections import OrderedDict, deque
 from contextlib import suppress
@@ -1807,7 +1808,7 @@ class Client:
             spawn = False
         done = yielded = lossy = launched = False
         why = None  # the kill line's sub-reason for a failed or poisoned step (log only)
-        results, rewritten = {}, {}
+        results, replayed, rewritten = {}, {}, {}
         try:
             if not spawn:
                 n = len(session.consumed)
@@ -1819,11 +1820,13 @@ class Client:
                     session.admission.rearm(timeout, frame['message']['content'])
                     session.send(frame)
                 else:
-                    results = {m['tool_call_id']: (m['content'], bool(m.get('is_error'))) for m in messages[n:]}
+                    results = {m['tool_call_id']: (_mcp_content(m), bool(m.get('is_error'))) for m in messages[n:]}
+                    replayed = {m['tool_call_id']: [{'type': 'text', 'text': m['content']}] if isinstance(m['content'], str) else content_blocks(m['content'])
+                                for m in messages[n:]}
                     # Native replays the MCP results it holds, in its own call order, not Hermes' tool messages: anchor on that.
                     called = [c.get('id') for c in messages[n - 1].get('tool_calls') or []]
                     order = [i for i in called if i in results] + [i for i in results if i not in called]
-                    session.admission.rearm(timeout, [{'type': 'tool_result', 'tool_use_id': tool_id, 'content': [{'type': 'text', 'text': results[tool_id][0]}], **({'is_error': True} if results[tool_id][1] else {})}
+                    session.admission.rearm(timeout, [{'type': 'tool_result', 'tool_use_id': tool_id, 'content': replayed[tool_id], **({'is_error': True} if results[tool_id][1] else {})}
                                                       for tool_id in order])
                     session.deliver(results)
             else:
@@ -1854,7 +1857,7 @@ class Client:
                     # Native echoes each MCP result as it entered its own history.
                     for block in event.get('message', {}).get('content') or []:
                         if isinstance(block, dict) and block.get('type') == 'tool_result' and block.get('tool_use_id') in results:
-                            rewritten[block['tool_use_id']] = _native_text(block.get('content'))
+                            rewritten[block['tool_use_id']] = block.get('content')
                 elif kind == 'rate_limit_event':
                     summary = _rate_limit_summary(event)
                     _log_rate_limit(summary)
@@ -1956,7 +1959,8 @@ class Client:
                 raise ClaudeAPIError('Native API error: ' + (native_error or str(final.get('subtype'))), NATIVE_ERROR_STATUS.get(str(native_error_code)))
             # Native persisted or truncated a result it got over MCP: its history keeps that rewrite, so answer, then replay
             # next step. Intact results in another order are unrestored too, and keep the session.
-            lossy = bool(admission.unrestored) and any(not text.startswith(results[i][0]) for i, text in rewritten.items())
+            lossy = bool(admission.unrestored) and any(not _native_text(kept).startswith(_native_text(replayed[i])) or _images(kept) != _images(replayed[i])
+                                                          for i, kept in rewritten.items())
             poisoned = poisoned or lossy
             # The relay dropped a call cut off mid-argument (finish length), but native's transcript keeps it, where it
             # would reach the API with no tool_result: answer, then replay Hermes' history next step.
@@ -2385,7 +2389,7 @@ def _session_expects(expect, suffix):
         return False
     if expect == 'user':
         return all(m.get('role') == 'user' for m in suffix)
-    return (len(suffix) == len(expect) and all(m.get('role') == 'tool' and isinstance(m.get('content'), str) for m in suffix)
+    return (len(suffix) == len(expect) and all(m.get('role') == 'tool' and _mcp_content(m) is not None for m in suffix)
             and {m.get('tool_call_id') for m in suffix} == expect)
 
 
@@ -2455,9 +2459,77 @@ def _gen_fields(body):
     return 'gen=' + ','.join(f'{k}:{"-" if v is None else v}' for k, v in values)
 
 
+def _images(content):
+    """The image sources of a tool result's content, in order."""
+    return [b.get('source') for b in content if isinstance(b, dict) and b.get('type') == 'image'] if isinstance(content, list) else []
+
+
+# Native keeps an MCP image byte for byte only up to a size; past it, it recompresses (Claude Code 2.1.355, measured with
+# evals/directsdk_image_limits.py: 670,340 base64 characters kept, 799,356 not). Kept well below that.
+SESSION_IMAGE_CHARS, SESSION_IMAGE_SIDE = 600_000, 1_990
+
+
+def _image_side(media, data):
+    """The longer side of a PNG or JPEG in pixels, None when the bytes are not that format."""
+    raw = base64.b64decode(data, validate=True)
+    if media == 'image/png' and raw[:8] == b'\x89PNG\r\n\x1a\n' and raw[12:16] == b'IHDR' and len(raw) >= 24:
+        return max(int.from_bytes(raw[16:20], 'big'), int.from_bytes(raw[20:24], 'big'))
+    if media == 'image/jpeg' and raw[:2] == b'\xff\xd8':
+        at = 2
+        while at + 9 <= len(raw) and raw[at] == 0xff:
+            marker = raw[at + 1]
+            if marker == 0xff:  # a fill byte
+                at += 1
+            elif 0xc0 <= marker <= 0xcf and marker not in (0xc4, 0xc8, 0xcc):
+                return max(int.from_bytes(raw[at + 5:at + 7], 'big'), int.from_bytes(raw[at + 7:at + 9], 'big'))
+            else:
+                at += 2 + int.from_bytes(raw[at + 2:at + 4], 'big')
+    return None
+
+
+def _side(source):
+    try:
+        return _image_side(source.get('media_type'), source['data'])
+    except ValueError:  # not base64
+        return None
+
+
+def _mcp_content(message):
+    """A Hermes tool result as MCP reply blocks, None when native could not take it over its parked call.
+
+    Text, and PNG or JPEG images small enough that native keeps them in its history as a replay would send them.
+    Anything else (a larger image, a document, an error with an image, a malformed block) is replayed on a new native."""
+    content = message.get('content')
+    if isinstance(content, str):
+        return [{'type': 'text', 'text': content}]
+    if not isinstance(content, list) or message.get('is_error'):
+        return None
+    try:
+        blocks = content_blocks(content)
+    except (RequestRejected, AttributeError, KeyError, TypeError, ValueError):
+        return None
+    out = []
+    for block in blocks:
+        source = block.get('source') or {}
+        if block.get('type') == 'text' and block.get('text') and set(block) == {'type', 'text'}:
+            out.append({'type': 'text', 'text': block['text']})
+        elif (block.get('type') == 'image' and set(block) == {'type', 'source'} and source.get('type') == 'base64'
+              and isinstance(source.get('data'), str) and len(source['data']) <= SESSION_IMAGE_CHARS
+              and 0 < (_side(source) or 0) <= SESSION_IMAGE_SIDE):
+            out.append({'type': 'image', 'data': source['data'], 'mimeType': source['media_type']})
+        else:
+            return None
+    return out or None
+
+
+def _result_text(message):
+    content = message['content']
+    return content if isinstance(content, str) else ''.join(b['text'] for b in _mcp_content(message) if b['type'] == 'text')
+
+
 def _session_oversize(message):
     """A Hermes tool result native would not keep verbatim if it arrived as an MCP reply (it measures UTF-16 units)."""
-    content, limit = message['content'], SESSION_ERROR_SAFE if message.get('is_error') else SESSION_RESULT_SAFE
+    content, limit = _result_text(message), SESSION_ERROR_SAFE if message.get('is_error') else SESSION_RESULT_SAFE
     return len(content) > limit or (2 * len(content) > limit and _utf16_len(content) > limit)
 
 
@@ -2590,7 +2662,7 @@ class NativeSession:
         if tool_id in self.parked and tool_id in self.results:
             request_id, rpc_id = self.parked.pop(tool_id)
             content, is_error = self.results.pop(tool_id)
-            self._reply(request_id, {'jsonrpc': '2.0', 'id': rpc_id, 'result': {'content': [{'type': 'text', 'text': content}], 'isError': is_error}})
+            self._reply(request_id, {'jsonrpc': '2.0', 'id': rpc_id, 'result': {'content': content, 'isError': is_error}})
 
     def deliver(self, results):
         """Hermes' tool results, answered as native asks for each parked call (in native's order)."""
@@ -2730,7 +2802,7 @@ def _session_checkout(ident, keys, messages, first, login=None, effort=None):
         found = matches[0] if len(matches) == 1 else None
         suffix = messages[len(found.consumed):] if found is not None else []
         if found is not None and found.expect != 'user' and (any(_session_oversize(m) for m in suffix)
-                                                           or sum(_utf16_len(m['content']) for m in suffix) > SESSION_ROUND_SAFE):
+                                                           or sum(_utf16_len(_result_text(m)) for m in suffix) > SESSION_ROUND_SAFE):
             # Answered over MCP, native would rewrite this result (a stub, or a cut error): replay the history on a new native.
             stale.append(found)
             found, how, oversize = None, 'rebuild:oversize', found

@@ -275,7 +275,7 @@ class Upstream:
                     self.wfile.write(error)
                     return
                 if results and last['role'] == 'user' and content[0].get('type') == 'tool_result':
-                    texts = [r['content'][0]['text'] if isinstance(r['content'], list) else r['content'] for r in results]
+                    texts = [r['content'][0].get('text', '') if isinstance(r['content'], list) else r['content'] for r in results]
                     payload = sse(f'm{n}', [{'type': 'text', 'text': 'got ' + '+'.join(texts)}], 'end_turn')
                 elif 'refuse' in text:
                     payload = sse(f'm{n}', [{'type': 'tool_use', 'id': f'toolu_{n}r', 'name': 'mcp__hermes__probe', 'input': {}}], 'refusal',
