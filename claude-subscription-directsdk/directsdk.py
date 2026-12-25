@@ -30,10 +30,10 @@ from types import SimpleNamespace
 try:
     from . import concurrency
     from .admission import Admission
-    from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
+    from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from .process_tree import kill_process_tree, own_process_group, unreaped
     from .directsdk_setup import (
-        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, logged_out_message, missing_hint, PLUGIN_ID, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, missing_hint, PLUGIN_ID, _resolve as resolve_claude,
         apply_config_dir, apply_pool_login, apply_profile_credential, pool_login,
         is_console_api_key,
         apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, login_confirmed_signed_in, max_concurrent, observe_rate_limit,
@@ -42,10 +42,10 @@ try:
 except ImportError:
     import concurrency
     from admission import Admission
-    from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
+    from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from process_tree import kill_process_tree, own_process_group, unreaped
     from directsdk_setup import (
-        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, logged_out_message, missing_hint, PLUGIN_ID, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, missing_hint, PLUGIN_ID, _resolve as resolve_claude,
         apply_config_dir, apply_pool_login, apply_profile_credential, pool_login,
         is_console_api_key,
         apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, login_confirmed_signed_in, max_concurrent, observe_rate_limit,
@@ -483,7 +483,9 @@ def native_format_schema(node):
     return out
 
 
-def request_body(kwargs):
+def request_body(kwargs, facts=None):
+    """``facts``: the installed Claude Code's model facts (cli_facts), which decide the thinking policy and effort
+    levels of models the plugin does not pin."""
     allowed = {'model', 'messages', 'tools', 'stream', 'stream_options', 'max_tokens', 'max_completion_tokens',
                'temperature', 'top_p', 'stop', 'extra_body', 'extra_headers', 'timeout', 'tool_choice', 'parallel_tool_calls', 'n', 'response_format',
                'hermes_auxiliary', 'hermes_cache_ttl'}
@@ -523,15 +525,15 @@ def request_body(kwargs):
         if effort not in (None, 'none', 'low', 'medium', 'high', 'xhigh', 'max'):
             raise RequestRejected('Unsupported native reasoning effort')
         if reasoning.get('enabled') is False or effort == 'none':
-            if supports_adaptive_thinking(kwargs.get('model')) and kwargs.get('hermes_auxiliary') is not True:
+            if supports_adaptive_thinking(kwargs.get('model'), facts) and kwargs.get('hermes_auxiliary') is not True:
                 # A conversation step keeps thinking on at the lowest effort: Hermes turns reasoning off for single
                 # turns (its voice-turn route, a thinking-only truncation's continuation), and toggling the thinking
                 # parameters drops the conversation's message cache, a full history rewrite each way. Effort alone
                 # keeps it (owner decision 2026-11-23: it adds thinking, never removes any). Auxiliary one-shots
                 # share no conversation cache and keep the off below.
                 body['thinking'] = {'type': 'adaptive', 'display': 'summarized'}
-                body['output_config'] = {'effort': 'low'}
-            elif accepts_thinking_disable(kwargs.get('model')):
+                body['output_config'] = {'effort': supported_effort(kwargs.get('model'), 'low', facts)}
+            elif accepts_thinking_disable(kwargs.get('model'), facts):
                 body['thinking'] = {'type': 'disabled'}
                 # Native clear-thinking context edits are invalid when thinking is disabled.
                 body['context_management'] = {'edits': []}
@@ -539,16 +541,16 @@ def request_body(kwargs):
                 # The disable is impossible here, and with no effort native thinks at its default
                 # (hundreds to ~1k reasoning tokens on a short structured answer, 2x the latency).
                 # The lowest effort is the nearest "off": it reaches --effort below.
-                body['output_config'] = {'effort': 'low'}
+                body['output_config'] = {'effort': supported_effort(kwargs.get('model'), 'low', facts)}
         else:
             # Routes without adaptive thinking (Haiku 4.5) 400 on the block; their own
             # default thinking plus the effort signal below stand in for it.
-            if reasoning.get('enabled') is True and supports_adaptive_thinking(kwargs.get('model')):
+            if reasoning.get('enabled') is True and supports_adaptive_thinking(kwargs.get('model'), facts):
                 # 4.7+ defaults thinking.display to "omitted" (empty thinking + signature only),
                 # which leaves Hermes' reasoning panel blank. Mirror core's anthropic_adapter.
                 body['thinking'] = {'type': 'adaptive', 'display': 'summarized'}
             if effort:
-                body['output_config'] = {'effort': effort}
+                body['output_config'] = {'effort': supported_effort(kwargs.get('model'), effort, facts)}
     # Pop the extra_body contract first, then prefer an explicit non-None response_format.
     # kwargs.get('response_format', body.pop(...)) evaluated the default eagerly and dropped
     # the schema when a caller passed response_format=None (a common SDK default).
@@ -609,7 +611,7 @@ def request_body(kwargs):
     return encoded, manifest, names
 
 
-def native_command(resolved, model, root, body, system, mcp, env, session=False):
+def native_command(resolved, model, root, body, system, mcp, env, session=False, facts=None):
     """The native argv for one launch, per call or for a session; writes its private settings and system files."""
     # Native settings apply env inside the process, avoiding execve's
     # per-argument/environment-string limit for full Hermes schemas.
@@ -625,7 +627,7 @@ def native_command(resolved, model, root, body, system, mcp, env, session=False)
     # Per call native answers one turn; a session runs on, allowed to call the hermes MCP tools only.
     turns = ['--permission-mode', 'dontAsk', '--allowedTools', 'mcp__hermes'] if session else ['--max-turns', '1', '--permission-mode', 'dontAsk']
     # The resolved path matters on Windows: CreateProcess finds claude.exe on PATH but not the npm claude.cmd shim.
-    command = resolved + ['-p', '--model', native_model(model), '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--tools', '', '--system-prompt-file', str(root / 'system.md'), '--settings', str(root / 'settings.json'), '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands', *turns, '--no-session-persistence', '--mcp-config', json.dumps(mcp)]
+    command = resolved + ['-p', '--model', native_model(model, facts), '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--tools', '', '--system-prompt-file', str(root / 'system.md'), '--settings', str(root / 'settings.json'), '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands', *turns, '--no-session-persistence', '--mcp-config', json.dumps(mcp)]
     # Native appends a per-turn effort message at its own level (the CLI default unless
     # --effort is given), which overrides the top-level output_config.effort from the extra body.
     effort = parsed.get('output_config', {}).get('effort')
@@ -1373,7 +1375,11 @@ class Client:
         request = request or self._register()
         fallbacks_by_frame = {}
         try:
-            body, manifest, names = request_body(kwargs)
+            # What the installed Claude Code says about its models: this process's one frozen snapshot (the one the
+            # profile sized the context window from), a stat-only read, never a spawn. Every consumer below gets this
+            # same object, so a session's identity, body and argv never change while the process lives.
+            facts = installed_facts(self.command, self.env)
+            body, manifest, names = request_body(kwargs, facts)
             system, frames = prepare_history(kwargs.get('messages', []), names, fallbacks_by_frame=fallbacks_by_frame)
             if kwargs.get('tools') and claude_guidance_enabled():
                 system = with_guidance(system)
@@ -1394,10 +1400,10 @@ class Client:
                 # Its deltas already reach a display; a second, direct copy of the same text races them through
                 # Hermes' relay and posts prefix, whole and tail as separate messages.
                 interim_agent = None
-            run = self._run_session(request, kwargs, body, manifest, names, system, frames, interim_agent,
+            run = self._run_session(request, kwargs, body, manifest, names, system, frames, interim_agent, facts,
                                     fallbacks_by_frame=fallbacks_by_frame)
         else:
-            run = self._run(request, kwargs, body, manifest, names, system, frames)
+            run = self._run(request, kwargs, body, manifest, names, system, frames, facts)
         stream = Stream(run, request)
         if kwargs.get('stream'):
             return stream
@@ -1464,7 +1470,7 @@ class Client:
                    CLAUDE_CODE_DISABLE_FILE_MENTIONS='1')
         return env, resolved, upstream, billed
 
-    def _run(self, request, kwargs, body, manifest, names, system, frames):
+    def _run(self, request, kwargs, body, manifest, names, system, frames, facts=None):
         hermes_names = {native: hermes for hermes, native in names.items()}
         p = None
         reader = None
@@ -1500,7 +1506,7 @@ class Client:
                 # never replayed, so the relay drops its message cache marks instead of moving them.
                 request.admission.one_shot = kwargs.get('hermes_auxiliary') is True and not manifest and len(frames) == 1
                 env['ANTHROPIC_BASE_URL'] = request.admission.url
-                command = native_command(resolved, kwargs['model'], root, body, system, mcp, env)
+                command = native_command(resolved, kwargs['model'], root, body, system, mcp, env, facts=facts)
                 session_id = conversation_session_id(system, frames)
                 # Streamed tool arguments stay on unless this conversation's came back invalid (#164 #221 #326).
                 request.admission.eager = session_id not in _BUFFER_TOOL_INPUT
@@ -1748,7 +1754,8 @@ class Client:
                 with self._lock:
                     self._requests.discard(request)
 
-    def _run_session(self, request, kwargs, body, manifest, names, system, frames, interim_agent=None, *, fallbacks_by_frame=None):
+    def _run_session(self, request, kwargs, body, manifest, names, system, frames, interim_agent=None, facts=None, *,
+                     fallbacks_by_frame=None):
         """One Hermes step on a live native session; any mismatch rebuilds it from the full history."""
         hermes_names = {native: hermes for hermes, native in names.items()}
         started = time.monotonic()
@@ -1808,7 +1815,7 @@ class Client:
             session.spawn_how, session.drop_handed = how, drop_handed
             if not _session_admit(session):
                 # Every session slot is busy: this step takes the per-call path instead of exceeding the cap.
-                yield from self._run(request, kwargs, body, manifest, names, system, frames)
+                yield from self._run(request, kwargs, body, manifest, names, system, frames, facts)
                 return
             spawn = True
         else:
@@ -1836,7 +1843,7 @@ class Client:
                     session.deliver(results)
             else:
                 self._session_spawn(session, request, kwargs, body, manifest, names, system, frames, timeout, env, resolved,
-                                    upstream, fallbacks_by_frame=fallbacks_by_frame)
+                                    upstream, facts, fallbacks_by_frame=fallbacks_by_frame)
             emitted, native_error, native_error_code, final = '', None, None, None
             rate_limit = rejected_reset = rejected_window = None
             handed, opener_attempted, stopped = None, False, False
@@ -2082,7 +2089,7 @@ class Client:
             _session_log.info('session fallback: session=%s per-call after %s', session.ident[:8] + ':' + str(session.pid), type(error).__name__)
             if spawn:
                 _session_launched(error)
-            yield from self._run(request, kwargs, body, manifest, names, system, frames)
+            yield from self._run(request, kwargs, body, manifest, names, system, frames, facts)
         finally:
             if spawn and not launched and session.admission is not None and session.admission.used:
                 # The launch reached admission: a step that then failed upstream, or a stream the caller closed early
@@ -2095,7 +2102,7 @@ class Client:
                 self._requests.discard(request)
 
     def _session_spawn(self, session, request, kwargs, body, manifest, names, system, frames, timeout, env, resolved, upstream,
-                       *, fallbacks_by_frame=None):
+                       facts=None, *, fallbacks_by_frame=None):
         # MCP replies enter a kept-alive native as text-block lists. Replaying
         # Hermes' scalar tool results must use that same cache-prefix shape.
         session_id = conversation_session_id(system, frames)
@@ -2142,7 +2149,7 @@ class Client:
         # its setting for life, so its request bytes never change between steps.
         session.admission.eager = session_id not in _BUFFER_TOOL_INPUT
         env['ANTHROPIC_BASE_URL'] = session.admission.url
-        command = native_command(resolved, kwargs['model'], root, body, system, {'mcpServers': {'hermes': {'type': 'sdk', 'name': 'hermes'}}}, env, session=True)
+        command = native_command(resolved, kwargs['model'], root, body, system, {'mcpServers': {'hermes': {'type': 'sdk', 'name': 'hermes'}}}, env, session=True, facts=facts)
         command += ['--session-id', session_id]
         with request.lock:
             if request.cancelled.is_set():

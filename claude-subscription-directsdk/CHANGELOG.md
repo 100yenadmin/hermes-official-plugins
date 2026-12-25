@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+- The installed Claude Code decides which models exist (upstream 0.5.8 and 0.5.10). The plugin records what Claude Code says about its models (its zero-inference `initialize` answer, per installed binary). The `opus`, `sonnet`, `haiku` and `fable` aliases follow it, never onto an organization-gated model, and so do the thinking policy and effort levels of models the plugin does not pin. A process reads the answer once, when it loads the plugin, and session mode, per-call mode, the context window and `/model` all use that one answer, so a live conversation never changes its request or its session. The pinned table is the fallback until Claude Code has answered.
+- A new model of a family whose newest pinned model is 1M, and at least that new, needs no pin: it is listed as a `[1m]` row at 1M and a plain row at 200K, and a family alias resolving to it runs at 1M.
+- A model refused because Claude Code is too old now says to run `claude update`.
+- **Different from upstream:** the plugin never updates Claude Code (upstream's background `claude update` and npm install are left out), and a pinned model's effort is sent as asked whatever levels Claude Code lists, so its request bytes and session identity are the same with and without Claude Code's answer.
+
 ## [0.5.7+session.26] - Unreleased
 
 - Forward-port the upstream 0.5.1–0.5.6 changes onto session.25 (which already carries the 0.5.7 model updates). Paid fallback is available following upstream, including delegated children. Session errors carry rejected plan-window reset data; all replayed user frames carry the not-typed mark. Session transport retry keeps its existing admission rule; per-call mode follows upstream. Pool auth add/status also settle the selected login before reading its status.

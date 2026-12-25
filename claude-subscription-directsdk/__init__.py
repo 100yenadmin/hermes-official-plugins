@@ -9,7 +9,7 @@ from providers.base import ProviderProfile
 
 # Dual import: the Hermes loader imports this directory as a package; the flat test path does not.
 try:
-    from .model_catalog import ALIASES, MODEL_METADATA, MODEL_CAPABILITIES, PICKER_ROUTES, native_model
+    from .model_catalog import ALIASES, MODEL_METADATA, PICKER_ROUTES, capabilities, context_window, native_model
     from .directsdk_setup import _resolve, missing_hint
     from .extra_usage import usage_percent as _percent, window_percent as _window_percent
     # Resolve once at module import: plugin re-discovery can evict this package from sys.modules,
@@ -18,7 +18,7 @@ try:
     from . import directsdk_setup as _directsdk_setup
     from . import login_pool as _login_pool
 except ImportError:
-    from model_catalog import ALIASES, MODEL_METADATA, MODEL_CAPABILITIES, PICKER_ROUTES, native_model
+    from model_catalog import ALIASES, MODEL_METADATA, PICKER_ROUTES, capabilities, context_window, native_model
     from directsdk_setup import _resolve, missing_hint
     from extra_usage import usage_percent as _percent, window_percent as _window_percent
     import directsdk as _directsdk
@@ -31,6 +31,12 @@ logger = logging.getLogger(__name__)
 # an install prefix is handed over as its absolute path; a PATH hit keeps the bare name and follows PATH.
 _found = _resolve(None, os.environ)
 _process_command = 'claude' if _found is None or shutil.which('claude') else _found[0]
+# The first read: this freezes the process's one snapshot (installed_facts), the pinned table when no CLI resolves now.
+# The requests, the context window, the /model aliases and the capabilities below all read it.
+try:
+    _facts_at_start = _directsdk_setup.installed_facts(refresh=False)
+except Exception:  # never fail the provider's registration over the facts file
+    _facts_at_start = None
 
 
 # A `limits[]` kind maps to a fixed label; a model-scoped limit reads "<model> week" (Fable's own
@@ -144,8 +150,13 @@ class ClaudeOAuthDirectSDKProfile(ProviderProfile):
     model_metadata = MODEL_METADATA
 
     def get_model_context_length(self, model):
-        route = native_model(model)
-        pinned = self.model_metadata.get(route, {}).get('context_window')
+        # An alias answers for the model the installed Claude Code resolves it to: the process's frozen snapshot, which
+        # the requests read too, so the window and the route always agree (a stat-only read, no spawn).
+        facts = _directsdk_setup.installed_facts(refresh=False)
+        route = native_model(model, facts)
+        # Pinned, or a newer model of a long-context family (model_catalog.context_window): the route carries [1m].
+        pinned = self.model_metadata.get(route, {}).get('context_window') or (
+            context_window(route.removesuffix('[1m]'), facts) if route.endswith('[1m]') else None)
         # Unpinned: behind the relay native Claude Code runs a plain id within its 200K default, and
         # Hermes' own family guess (claude-opus-5-5 -> 1M before it was pinned) would outgrow that.
         # A [1m] id stays unreported: no Hermes guess exceeds the 1M native budget, nor is it promised.
@@ -289,7 +300,7 @@ profile = ClaudeOAuthDirectSDKProfile(
     supports_health_check=False,
     # Per-model only: the profile-wide supports_vision would also flip computer_use screenshots
     # for unpinned ids to native, where the executor still treats them as text-only.
-    model_capabilities=MODEL_CAPABILITIES,
+    model_capabilities=capabilities(_facts_at_start),
     native_reasoning_details_type='claude-subscription-directsdk-experimental.native_assistant',
     env_vars=(),
     base_url='process://claude-subscription-directsdk-experimental',
@@ -299,7 +310,10 @@ profile = ClaudeOAuthDirectSDKProfile(
     default_aux_model='claude-sonnet-5[1m]',
     # Access-gated models (Mythos) stay out: an account sees one only when its own picker offers it.
     fallback_models=PICKER_ROUTES,
-    model_aliases={alias: native_model(alias) for alias in ALIASES},
+    # Core's /model resolves these before the request reaches the plugin, so they follow the installed Claude Code's
+    # own aliases from this process's one snapshot (installed_facts, taken here at import), else the pinned table.
+    model_aliases={alias: native_model(alias, _facts_at_start) for alias in
+                   {**ALIASES, **((_facts_at_start or {}).get('aliases') or {})}},
     # A dataclass field (Hermes >= 0.21.4), so a method on the subclass would be shadowed by its None default.
     classify_api_error=classify_api_error,
 )
