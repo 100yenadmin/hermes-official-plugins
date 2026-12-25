@@ -1725,7 +1725,7 @@ class Client:
                     mcp = {'mcpServers': {'hermes': {'command': sys.executable, 'args': [str(root / 'inert_mcp.py'), str(root / 'tools.json')]}}}
                 env, resolved, upstream, billed = yield from self._native_env(request, kwargs, timeout, pooled_login=self._login)
                 # Wait for a free slot (#329), then check extra usage: calls that ran meanwhile may have crossed the limit.
-                slot = yield from concurrency.acquire(max_concurrent(), request.cancelled, timeout,
+                slot = yield from concurrency.acquire(max_concurrent, request.cancelled, timeout,
                                                       lambda: self._chunk(kwargs['model'], {}))
                 # The extra_usage setting refuses here, before anything is billed (#43).
                 check_extra_usage(resolved, billed, upstream)
