@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.5.10+session.27] - Unreleased
+
+- Session mode: a tool result with small PNG or JPEG images goes to the live native instead of starting a new one. Larger images, other list content and any image native changed are replayed as before.
+- The scrub that keeps Hermes' other secrets out of Claude Code keeps working once Hermes drops the old name of its rules (`tools.environments`): they are read from their new place (`terminal_backends`), on older versions still from the old one.
+- New models work without a plugin release (upstream 0.5.8 and 0.5.10). When Hermes reads the model list, the plugin records what Claude Code says about its models (its zero-inference `initialize` answer, per installed binary). The thinking policy and effort levels of models the plugin does not pin follow that record. A process reads it once, when it loads the plugin, so a live conversation never changes its request or its session.
+- A new model of a family whose newest pinned model is 1M, and at least that new, needs no pin: it is listed as a `[1m]` row at 1M and a plain row at 200K.
+- A model refused because Claude Code is too old now says to run `claude update`.
+- **Different from upstream:**
+  - The short names (`opus`, `sonnet`, `haiku`, `fable` and the rest) always mean the plugin's pinned model. Upstream lets the installed Claude Code decide them, so a chat could change its model through a restart.
+  - A pinned model's effort is sent as asked, whatever levels Claude Code lists, so its request bytes and session identity never depend on the record.
+  - A request never starts Claude Code to fill a missing record; only reading the model list does.
+  - The plugin never updates Claude Code: upstream's background `claude update` and npm install are left out.
+
 ## [0.5.7+session.26] - Unreleased
 
 - Forward-port the upstream 0.5.1–0.5.6 changes onto session.25 (which already carries the 0.5.7 model updates). Paid fallback is available following upstream, including delegated children. Session errors carry rejected plan-window reset data; all replayed user frames carry the not-typed mark. Session transport retry keeps its existing admission rule; per-call mode follows upstream. Pool auth add/status also settle the selected login before reading its status.

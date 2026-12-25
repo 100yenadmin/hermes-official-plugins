@@ -9,7 +9,7 @@ from providers.base import ProviderProfile
 
 # Dual import: the Hermes loader imports this directory as a package; the flat test path does not.
 try:
-    from .model_catalog import ALIASES, MODEL_METADATA, MODEL_CAPABILITIES, PICKER_ROUTES, native_model
+    from .model_catalog import ALIASES, MODEL_METADATA, PICKER_ROUTES, capabilities, context_window, native_model
     from .directsdk_setup import _resolve, missing_hint
     from .extra_usage import usage_percent as _percent, window_percent as _window_percent
     # Resolve once at module import: plugin re-discovery can evict this package from sys.modules,
@@ -18,7 +18,7 @@ try:
     from . import directsdk_setup as _directsdk_setup
     from . import login_pool as _login_pool
 except ImportError:
-    from model_catalog import ALIASES, MODEL_METADATA, MODEL_CAPABILITIES, PICKER_ROUTES, native_model
+    from model_catalog import ALIASES, MODEL_METADATA, PICKER_ROUTES, capabilities, context_window, native_model
     from directsdk_setup import _resolve, missing_hint
     from extra_usage import usage_percent as _percent, window_percent as _window_percent
     import directsdk as _directsdk
@@ -31,6 +31,12 @@ logger = logging.getLogger(__name__)
 # an install prefix is handed over as its absolute path; a PATH hit keeps the bare name and follows PATH.
 _found = _resolve(None, os.environ)
 _process_command = 'claude' if _found is None or shutil.which('claude') else _found[0]
+# The first read: this freezes the process's one snapshot (installed_facts), the pinned table when no CLI resolves now.
+# The requests' thinking and effort rules for unpinned models and the capabilities below read it.
+try:
+    _facts_at_start = _directsdk_setup.installed_facts()
+except Exception:  # never fail the provider's registration over the facts file
+    _facts_at_start = None
 
 
 # A `limits[]` kind maps to a fixed label; a model-scoped limit reads "<model> week" (Fable's own
@@ -145,7 +151,9 @@ class ClaudeOAuthDirectSDKProfile(ProviderProfile):
 
     def get_model_context_length(self, model):
         route = native_model(model)
-        pinned = self.model_metadata.get(route, {}).get('context_window')
+        # Pinned, or a newer model of a long-context family (model_catalog.context_window): the route carries [1m].
+        pinned = self.model_metadata.get(route, {}).get('context_window') or (
+            context_window(route.removesuffix('[1m]')) if route.endswith('[1m]') else None)
         # Unpinned: behind the relay native Claude Code runs a plain id within its 200K default, and
         # Hermes' own family guess (claude-opus-5-5 -> 1M before it was pinned) would outgrow that.
         # A [1m] id stays unreported: no Hermes guess exceeds the 1M native budget, nor is it promised.
@@ -289,7 +297,7 @@ profile = ClaudeOAuthDirectSDKProfile(
     supports_health_check=False,
     # Per-model only: the profile-wide supports_vision would also flip computer_use screenshots
     # for unpinned ids to native, where the executor still treats them as text-only.
-    model_capabilities=MODEL_CAPABILITIES,
+    model_capabilities=capabilities(_facts_at_start),
     native_reasoning_details_type='claude-subscription-directsdk-experimental.native_assistant',
     env_vars=(),
     base_url='process://claude-subscription-directsdk-experimental',

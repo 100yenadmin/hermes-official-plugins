@@ -17,6 +17,7 @@ message's content blocks; cache_control is not prompt text and is ignored when c
 Prints only positions, roles, block types, lengths and short hashes.
 """
 import argparse
+import base64
 import hashlib
 from http.server import ThreadingHTTPServer
 import importlib.util
@@ -39,7 +40,8 @@ PNG = "data:image/png;base64,iVBORw0KGgo="  # as tests/test_directsdk_vision.py 
 SHAPES = {"C0": "control: logged shutdown, cold respawn", "S1": "image tool result", "S2": "user message with the pending result",
           "S3": "pool loss, no kill line", "S3b": "native process died",
           "S1b": "image inside the compared prefix: S1, then a second image retires the replayed native",
-          "C0b": "text control for S1b: C0, one more turn, then a second logged shutdown"}
+          "C0b": "text control for S1b: C0, one more turn, then a second logged shutdown",
+          "S1r": "image delivered to the live native, one more turn, then a logged shutdown: does the successor replay it alike?"}
 RESULT = ("Public synthetic result\n" * 100)[:2048]
 
 
@@ -166,7 +168,7 @@ def shape(native, binary, model, name, log, subscription, turns=1):
         peer.timings, peer.stream, peer.stream_gap, peer.long_tool = [], False, 0, False
         worker = threading.Thread(target=peer.serve_forever, daemon=True)
         worker.start()
-        client = native.Client(command=str(binary), env=cc.isolated_env(tmp, peer.server_port, True, subscription), timeout=45)
+        client = native.Client(command=str(binary), env=cc.isolated_env(tmp, peer.server_port, True, subscription), timeout=240)
 
         def request(messages, tool_count, label):
             peer.tool_count = tool_count
@@ -196,7 +198,7 @@ def shape(native, binary, model, name, log, subscription, turns=1):
             (call,) = pending["tool_calls"]
             result = {"role": "tool", "tool_call_id": call["id"], "content": RESULT}
             image = [{"type": "text", "text": "Public synthetic screenshot:"}, {"type": "image_url", "image_url": {"url": PNG}}]
-            if name in ("S1", "S1b"):
+            if name in ("S1", "S1b", "S1r"):
                 result["content"] = image
             history.append(result)
             if name == "S2":
@@ -212,12 +214,13 @@ def shape(native, binary, model, name, log, subscription, turns=1):
                 native.kill_process_tree(session.process)
                 session.process.wait(timeout=10)
             answered = request(history, 0, "shape step")
-            if name in ("S1b", "C0b"):
+            if name in ("S1b", "C0b", "S1r"):
                 old_pid = report["steps"][-1]["pid"]
                 history += [answered, {"role": "user", "content": f"Public main question {turns + 2}: run the probes."}]
                 pending = request(history, 1, "second hop (call left pending)")
                 history += [pending, {"role": "tool", "tool_call_id": pending["tool_calls"][0]["id"], "content": image if name == "S1b" else RESULT}]
-                if name == "C0b":
+                report["image_mode"] = report["steps"][-2]["mode"]
+                if name in ("C0b", "S1r"):
                     native._session_shutdown()
                 request(history, 0, "second hop shape step")
             shaped = report["steps"][-1]
@@ -266,7 +269,7 @@ def case(native, binary, model, name, log, subscription):
         peer.timings, peer.stream, peer.stream_gap, peer.long_tool = [], False, 0, False
         worker = threading.Thread(target=peer.serve_forever, daemon=True)
         worker.start()
-        client = native.Client(command=str(binary), env=cc.isolated_env(tmp, peer.server_port, True, subscription), timeout=45)
+        client = native.Client(command=str(binary), env=cc.isolated_env(tmp, peer.server_port, True, subscription), timeout=240)
         history, turn = [{"role": "system", "content": cc.SYSTEM}], 0
         try:
             for op in ops:
@@ -361,10 +364,14 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--model", default="claude-opus-5-5")
+    parser.add_argument("--image", type=Path, help="send this image instead of the smallest PNG")
     parser.add_argument("--subscription", action="store_true", help="emulate a subscription login offline (public fixtures)")
     parser.add_argument("--only", default=",".join(SHAPES))
     parser.add_argument("--turns", type=int, default=1, help="complete turns (3 rounds each) before the pending call")
     args = parser.parse_args()
+    if args.image:
+        kind = {".jpg": "jpeg"}.get(args.image.suffix, args.image.suffix[1:])
+        PNG = f"data:image/{kind};base64,{base64.b64encode(args.image.read_bytes()).decode()}"
     args.only = args.only.split(",")
     if any(name not in SHAPES and name not in CASES for name in args.only):
         parser.error("--only takes " + ",".join([*SHAPES, *CASES]))

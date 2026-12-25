@@ -719,9 +719,16 @@ def _unmarked(block):
         return block
     out = {k: block[k] for k in sorted(block) if k != 'cache_control'}
     if block.get('type') == 'tool_result' and isinstance(block.get('content'), list):
-        out['content'] = [{k: b[k] for k in sorted(b) if k != 'cache_control'} if isinstance(b, dict) else b
+        out['content'] = [_sorted_source({k: b[k] for k in sorted(b) if k != 'cache_control'}) if isinstance(b, dict) else b
                           for b in block['content']]
-    return out
+    return _sorted_source(out)
+
+
+def _sorted_source(block):
+    """An image's or document's ``source`` holds protocol fields too: their order is no change either."""
+    if block.get('type') in ('image', 'document') and isinstance(block.get('source'), dict):
+        block['source'] = {k: block['source'][k] for k in sorted(block['source'])}
+    return block
 
 
 def _block_kind(block):
