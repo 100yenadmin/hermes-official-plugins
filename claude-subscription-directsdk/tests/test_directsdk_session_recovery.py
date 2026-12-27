@@ -328,3 +328,33 @@ def test_a_pin_that_stays_gone_falls_back_once_the_wait_is_over(rig, installed, 
     began = time.monotonic()
     messages += [as_history(second), {'role': 'user', 'content': 'and on'}]
     assert mode(step(client, messages)) == 'reused' and time.monotonic() - began < 1
+
+
+def test_session_folders_of_killed_processes_are_swept_and_a_live_ones_is_not(rig, tmp_path, monkeypatch):
+    import tempfile
+    scratch = tmp_path / 'temp'
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, 'tempdir', str(scratch))
+    monkeypatch.setattr(directsdk, '_swept', False)
+
+    def age(folder, days):
+        os.utime(folder, (time.time() - days * 86400,) * 2)
+
+    def leave(name, days, *files):
+        folder = scratch / name
+        folder.mkdir()
+        for file in files:
+            (folder / file).write_text('private')
+        age(folder, days)
+        return folder
+    dead = leave('claude-directsdk-session-dead0001', 8, 'system.md', 'settings.json')
+    kept = [leave('claude-directsdk-session-live0001', 6, 'system.md', 'settings.json'), leave('claude-directsdk-session-other001', 8, 'system.md', 'notes.txt')]
+    messages = [{'role': 'user', 'content': 'hello'}]
+    messages += [as_history(step(rig.client(), messages)), {'role': 'user', 'content': 'next'}]
+    until(lambda: not dead.exists(), 5, 'the prompt a killed session left behind is never removed')
+    # A chat that has run for days keeps its folder: every step marks it as in use.
+    (session,) = directsdk._session_pool
+    age(session.root, 30)
+    assert mode(step(rig.client(), messages)) == 'reused'
+    directsdk._sweep_dead_requests()
+    assert session.root.exists() and all(folder.exists() for folder in kept)

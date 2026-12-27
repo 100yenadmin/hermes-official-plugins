@@ -1438,15 +1438,25 @@ _swept = False
 
 def _sweep_dead_requests():
     """Once per process: delete request folders (they hold the system prompt) that a killed Hermes process left more
-    than a day ago. Only a folder with our name and nothing but our own files in it goes."""
+    than a day ago. Only a folder with our name and nothing but our own files in it goes. A session's folder lives as long
+    as its chat: each step touches it (``_session_release``), and the week spares one an older plugin version serves,
+    which does not."""
     with suppress(OSError):
         for entry in os.scandir(tempfile.gettempdir()):
-            if not re.fullmatch(r'claude-directsdk-[a-z0-9_]{8}', entry.name):
+            ours = re.fullmatch(r'claude-directsdk-(session-)?[a-z0-9_]{8}', entry.name)
+            if not ours:
                 continue
             with suppress(OSError):
-                if time.time() - entry.stat(follow_symlinks=False).st_mtime > 86400 and entry.is_dir(follow_symlinks=False) \
+                if time.time() - entry.stat(follow_symlinks=False).st_mtime > (7 if ours[1] else 1) * 86400 and entry.is_dir(follow_symlinks=False) \
                         and set(os.listdir(entry.path)) <= _REQUEST_FILES:
                     shutil.rmtree(entry.path, ignore_errors=True)
+
+
+def _sweep_once():
+    global _swept
+    if not _swept:
+        _swept = True
+        threading.Thread(target=_sweep_dead_requests, daemon=True, name='directsdk-sweep').start()
 
 
 _process_cwd = None
@@ -1749,10 +1759,7 @@ class Client:
             timeout = getattr(timeout, 'read', timeout)
             if not isinstance(timeout, (int, float)) or timeout <= 0:
                 raise RequestRejected('timeout must be positive seconds')
-            global _swept
-            if not _swept:
-                _swept = True
-                threading.Thread(target=_sweep_dead_requests, daemon=True, name='directsdk-sweep').start()
+            _sweep_once()
             # Per-request files only; native runs in the stable cwd from _workdir. Windows stragglers
             # can still hold these open for a moment, and cleanup must not fail the request.
             with tempfile.TemporaryDirectory(prefix='claude-directsdk-', ignore_cleanup_errors=True) as tmp:
@@ -2410,6 +2417,7 @@ class Client:
             elif handed is not None:
                 frames, dropped, session.drop_turn = drop_open_turn_thinking(frames, handed, fallbacks_by_frame=fallbacks_by_frame)
                 session.open_turn_drop = f'again:{dropped}'
+        _sweep_once()
         root = Path(tempfile.mkdtemp(prefix='claude-directsdk-session-'))
         session.root, session.manifest = root, manifest
         # A parked hermes tool call lasts as long as Hermes runs the tool; Hermes already bounds its output.
@@ -3223,6 +3231,9 @@ def _session_release(session, request):
         else:
             session.busy, session.last_used = False, time.monotonic()
             evict = _session_trim(0, cap)
+    if not cancelled and session.root is not None:
+        with suppress(OSError):
+            os.utime(session.root)  # in use: another Hermes process must not sweep it (_sweep_dead_requests)
     for s in evict:
         s.kill('cancelled-during-handoff' if cancelled else 'lru')
     return not cancelled
