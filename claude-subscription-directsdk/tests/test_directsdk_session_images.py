@@ -1,8 +1,10 @@
 """Session mode: a tool result with images reaches the live native over its parked call, as a replay would send it."""
 import base64
+import json
 
 import pytest
 
+import admission
 import directsdk
 import test_directsdk_session as session_tests
 from test_directsdk_session import as_history, rig, step  # noqa: F401  (rig is a fixture)
@@ -25,12 +27,20 @@ PLAIN = "    if not force and size <= int("
 KEEPS = """    if any(b['type'] == 'image' for b in result['content']):
         return [b if b['type'] == 'text' else {'type':'image','source':{'type':'base64','media_type':b['mimeType'],'data':os.environ.get('FAKE_IMAGE_RESIZE') or b['data']}} for b in (result['content'][::-1] if os.environ.get('FAKE_IMAGE_TURNED') else result['content'])]
 """
+# Native keeps the text of its own answers, so its next request repeats them.
+DELTA = "            elif event['type'] == 'content_block_delta' and event['delta']['type'] == 'input_json_delta':\n"
+WRITES = """            elif event['type'] == 'content_block_delta' and event['delta']['type'] == 'text_delta':
+                message['content'][event['index']]['text'] += event['delta']['text']
+"""
 
 
 @pytest.fixture(autouse=True)
 def native_with_images(monkeypatch):
-    assert session_tests.NATIVE.count(PLAIN) == 1
-    monkeypatch.setattr(session_tests, 'NATIVE', session_tests.NATIVE.replace(PLAIN, KEEPS + PLAIN))
+    native = session_tests.NATIVE
+    for line, extra in ((PLAIN, KEEPS), (DELTA, WRITES)):
+        assert native.count(line) == 1
+        native = native.replace(line, extra + line)
+    monkeypatch.setattr(session_tests, 'NATIVE', native)
     monkeypatch.setattr(directsdk, '_native_changes_images', False, raising=False)
 
 
@@ -181,10 +191,8 @@ def test_an_image_round_forwarded_in_another_order_is_answered_then_replayed(rig
 
 
 def test_the_key_order_inside_an_image_source_is_no_change():
-    import admission
     source = {'type': 'base64', 'media_type': 'image/png', 'data': DATA}
     rows = [{'type': 'tool_result', 'tool_use_id': 'a', 'content': [{'type': 'image', 'source': s}]} for s in (source, dict(reversed(source.items())))]
-    import json
     assert len({json.dumps(admission._unmarked(row)) for row in rows}) == 1
     assert len({json.dumps(admission._unmarked(row['content'][0])) for row in rows}) == 1
 
@@ -194,3 +202,58 @@ def test_native_copies_are_compared_block_by_block():
     same = directsdk._kept_as_sent
     assert same([text, dict(image, cache_control={'type': 'ephemeral'}), {'type': 'text', 'text': 'reminder'}], [text, image])
     assert not any(same(kept, [text, image]) for kept in (None, 'a', [], [image, text], [text], [text, image, image]))
+
+
+def rows(body):
+    """A request's messages as the prompt cache sees them: no cache marks, block keys in any order."""
+    return [(m['role'], [json.dumps(admission._unmarked(b), sort_keys=True) for b in m['content']]) for m in body['messages']]
+
+
+def test_a_mislabelled_screenshot_never_breaks_the_chat(rig):
+    """A person asks, a tool returns a JPEG marked PNG, the answer arrives, and the chat goes on: one process, and each
+    request repeats the last one and sends what a replay sends. Before, Anthropic refused every message after it."""
+    wrong = [{'type': 'text', 'text': 'Screenshot:'}, picture(OTHER, 'image/png')]
+    messages, ids = call(rig)
+    messages += [{'role': 'tool', 'tool_call_id': i, 'content': wrong} for i in ids]
+    answer = step(rig.client(), messages)
+    assert answer.choices[0].message.content.startswith('got ')
+    messages += [as_history(answer), {'role': 'user', 'content': 'what is in the corner?'}]
+    after = step(rig.client(), messages)
+    assert after.choices[0].message.content == 'echo what is in the corner?'
+    messages += [as_history(after), {'role': 'user', 'content': 'thanks'}]
+    assert [mode(answer), mode(after), mode(step(rig.client(), messages))] == ['reused'] * 3 and len(rig.spawned()) == 1
+    asked, answered, followed, thanked = map(rows, rig.upstream.bodies)
+    assert answered[:len(asked)] == asked and followed[:len(answered)] == answered and thanked[:len(followed)] == followed
+    for body in rig.upstream.bodies[1:]:
+        for i in ids:
+            assert [b.get('source', {}).get('media_type') for b in sent(body, i)] == [None, 'image/jpeg']
+    assert messages[2]['content'] == wrong, "Hermes' own history is never rewritten"
+    directsdk._session_shutdown()
+    assert step(rig.client(), messages).choices[0].message.content == 'echo thanks' and len(rig.spawned()) == 2
+    assert rows(rig.upstream.bodies[-1]) == thanked
+
+
+def test_a_picture_claude_cannot_read_becomes_the_same_note_live_and_replayed(rig):
+    messages, ids = call(rig)
+    messages += [{'role': 'tool', 'tool_call_id': i, 'content': [picture(BMP), picture()]} for i in ids]
+    answer = step(rig.client(), messages)
+    assert mode(answer) == 'reused' and '[Image not attached: unsupported image format (image/bmp).]' in answer.choices[0].message.content
+    messages += [as_history(answer), {'role': 'user', 'content': 'next'}]
+    assert mode(step(rig.client(), messages)) == 'reused'
+    live = rows(rig.upstream.bodies[-1])
+    directsdk._session_shutdown()
+    step(rig.client(), messages)
+    assert rows(rig.upstream.bodies[-1]) == live
+
+
+def test_pictures_with_the_right_label_and_text_keep_their_exact_bytes():
+    gif, webp = (base64.b64encode(raw).decode() for raw in (b'GIF89a' + bytes(10), b'RIFF\x14\0\0\0WEBPVP8 ' + bytes(8)))
+    for media, data in (('image/png', DATA), ('image/jpeg', OTHER), ('image/gif', gif), ('image/webp', webp)):
+        source = {'data': data, 'type': 'base64', 'media_type': media}  # in the order the caller wrote it
+        for block in ({'type': 'image', 'source': source}, {'source': source, 'type': 'image', 'cache_control': {'type': 'ephemeral'}}):
+            assert json.dumps(directsdk.content_blocks([block])) == json.dumps([block])
+        assert json.dumps(directsdk.content_blocks([picture(data, media)])) == json.dumps(
+            [{'type': 'image', 'source': {'type': 'base64', 'media_type': media, 'data': data}}])
+    for content in ('text', [{'type': 'text', 'text': 'a', 'citations': []}], [{'type': 'tool_result', 'tool_use_id': 'a', 'content': 'b'}],
+                    [{'type': 'tool_result', 'content': [{'text': 'b', 'type': 'text'}], 'tool_use_id': 'a'}]):
+        assert json.dumps(directsdk.content_blocks(content)) == json.dumps(content if isinstance(content, list) else [{'type': 'text', 'text': content}])
