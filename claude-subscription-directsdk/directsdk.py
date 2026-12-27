@@ -1499,7 +1499,14 @@ def _resolve_through_update(command, env, cancelled, timeout, beat):
     """A generator returning ``resolve_claude(command, env)``; while it waits it yields ``beat()`` about once a second,
     as ``concurrency.acquire`` does, so Hermes' stale timer sees a live call."""
     key = (*(command or ()), env.get('CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND'))
-    resolved = _resolve_program(command, env)
+    pin = '' if command else (key[-1] or '').strip()
+
+    def find():
+        # A pin that has run here is waited for before another installed `claude` takes its place: that one would end
+        # every live session (the binary is part of its identity), and the pin's return would end them again.
+        found = _resolve_program(command, env)
+        return None if found and pin in _seen_cli and found[0] != pin else found
+    resolved = find()
     if resolved is None and key in _seen_cli:
         now = time.monotonic()
         end = min(_gone_since.setdefault(key, now) + UPDATE_GAP_S, now + timeout)
@@ -1513,9 +1520,11 @@ def _resolve_through_update(command, env, cancelled, timeout, beat):
             if time.monotonic() >= next_beat:
                 next_beat = time.monotonic() + 1
                 yield beat()
-            resolved = _resolve_program(command, env)
+            resolved = find()
     if resolved is not None:
         _seen_cli.add(key)
+        if resolved[0] == pin:
+            _seen_cli.add(pin)
         _gone_since.pop(key, None)
     return resolved or resolve_claude(command, env)
 

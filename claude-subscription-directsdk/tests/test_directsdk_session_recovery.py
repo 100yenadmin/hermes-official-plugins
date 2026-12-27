@@ -262,3 +262,69 @@ def test_a_session_whose_upstream_never_finishes_connecting_gives_up_soon(rig, m
         assert time.monotonic() - began < 8
     finally:
         silent.close()
+
+
+@pytest.fixture
+def installed(rig, tmp_path, monkeypatch):
+    """The rig's native as an installed `claude`, pinned or not, that an update takes away and puts back; another copy
+    waits further down PATH."""
+    monkeypatch.setattr(directsdk, '_seen_cli', set())
+    monkeypatch.setattr(directsdk, '_gone_since', {})
+    monkeypatch.setattr(directsdk, 'check_extra_usage', lambda *args: None)
+    command = rig.client().command
+    def put(folder):
+        exe = tmp_path / folder / 'claude'
+        exe.parent.mkdir()
+        exe.write_text('#!/bin/sh\n[ "$1" = --version ] && { echo "2.1.360 (Claude Code)"; exit; }\nexec "%s" "%s" "$@"\n' % tuple(command))
+        exe.chmod(0o755)
+        return exe
+    exe = put('main')
+
+    def build(pinned, other=False):
+        env = dict(rig.client().env, PATH=os.pathsep.join([os.defpath] if pinned else [str(exe.parent), os.defpath]))
+        if other:
+            env['PATH'] = str(put('other').parent) + os.pathsep + env['PATH']
+        if pinned:
+            env['CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND'] = str(exe)
+        return directsdk.Client(env=env, timeout=20)
+    return exe, build
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='a shell launcher stands in for the binary')
+@pytest.mark.parametrize('pinned, other', [(False, False), (True, False), (True, True)])
+def test_a_live_session_waits_out_an_update_and_carries_on(rig, installed, monkeypatch, pinned, other):
+    exe, build = installed
+    monkeypatch.setattr(directsdk.shutil, 'which', only_under(exe.parent.parent, directsdk.shutil.which))
+    client = build(pinned, other)
+    messages = [{'role': 'user', 'content': 'hello'}]
+    messages += [as_history(step(client, messages)), {'role': 'user', 'content': 'next'}]
+    aside = exe.with_name('aside')
+    exe.rename(aside)
+    threading.Timer(1.5, aside.rename, (exe,)).start()
+    began = time.monotonic()
+    second = step(client, messages, stream=True)
+    assert second.choices[0].message.content == 'echo next' and mode(second) == 'reused' and len(rig.spawned()) == 1
+    assert 1 < time.monotonic() - began < 6
+
+
+def only_under(folder, which):
+    """No `claude` but the test's own: the plugin also looks in the usual install folders."""
+    def found(cmd, mode=os.F_OK | os.X_OK, path=None):
+        hit = which(cmd, mode, path)
+        return hit if hit is None or os.path.basename(hit) != 'claude' or str(folder) in hit else None
+    return found
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='a shell launcher stands in for the binary')
+def test_a_pin_that_stays_gone_falls_back_once_the_wait_is_over(rig, installed, monkeypatch):
+    exe, build = installed
+    monkeypatch.setattr(directsdk, 'UPDATE_GAP_S', 1)
+    client = build(True, other=True)
+    messages = [{'role': 'user', 'content': 'hello'}]
+    messages += [as_history(step(client, messages)), {'role': 'user', 'content': 'next'}]
+    exe.unlink()
+    second = step(client, messages)
+    assert second.choices[0].message.content == 'echo next' and mode(second) == 'rebuild:ident'
+    began = time.monotonic()
+    messages += [as_history(second), {'role': 'user', 'content': 'and on'}]
+    assert mode(step(client, messages)) == 'reused' and time.monotonic() - began < 1
