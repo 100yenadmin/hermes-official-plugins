@@ -3,6 +3,7 @@ import os
 
 import pytest
 
+import cli_facts
 import directsdk
 
 TOO_OLD = "Claude Code 2.1.354 does not support this model"
@@ -26,9 +27,18 @@ def advice(exe):
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows npm layout")
 def test_a_windows_npm_copy_is_told_the_command_that_keeps_claude_code_working(tmp_path):
-    text = advice(package(tmp_path, shim=True))
-    assert f"npm install --global --allow-scripts=@anthropic-ai/claude-code --prefix {tmp_path} @anthropic-ai/claude-code@latest" in text
-    assert "claude update" not in text
+    exe = package(tmp_path, shim=True)
+    for run in (exe, str(tmp_path / "claude.cmd")):  # the binary itself, or npm's shim as PATH finds it
+        text = advice(run)
+        assert f"npm install --global --allow-scripts=@anthropic-ai/claude-code --prefix {tmp_path} @anthropic-ai/claude-code@latest" in text
+        assert "claude update" not in text
+
+
+def test_npms_shim_is_traced_to_its_package_and_nothing_else_is(tmp_path):
+    package(tmp_path, shim=True)
+    modules = tmp_path / "node_modules"
+    assert cli_facts.shim_modules(tmp_path / "claude.cmd") == cli_facts.shim_modules(modules / ".bin" / "claude.cmd") == modules
+    assert cli_facts.shim_modules(tmp_path / "claude") is None and cli_facts.shim_modules(tmp_path / "other" / "claude.cmd") is None
 
 
 def test_every_other_copy_is_still_told_claude_update(tmp_path):

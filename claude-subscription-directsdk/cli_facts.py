@@ -60,10 +60,20 @@ def npm_modules(exe):
     return None
 
 
+def shim_modules(exe):
+    """The ``node_modules`` folder of the Claude Code that npm's Windows shim ``exe`` (``claude.cmd``) starts, or None:
+    the package beside the shim (a global install) or above its ``.bin`` (a project's)."""
+    shim = Path(os.path.abspath(exe))
+    if shim.suffix.lower() not in ('.cmd', '.ps1'):
+        return None
+    modules = shim.parent.parent if shim.parent.name == '.bin' else shim.parent / 'node_modules'
+    return modules if modules.joinpath(*PACKAGE_PARTS).is_dir() else None
+
+
 def update_hint(exe):
     """The update to run by hand. On a Windows npm copy `claude update` leaves npm without permission for the install
     script, and npm 12 then takes the binary away without fetching the new one."""
-    modules = npm_modules(exe) if os.name == 'nt' and exe else None
+    modules = (npm_modules(exe) or shim_modules(exe)) if os.name == 'nt' and exe else None
     if modules is None or not (modules.parent / 'claude.cmd').is_file():
         return 'claude update'
     package, prefix = '/'.join(PACKAGE_PARTS), str(modules.parent)
