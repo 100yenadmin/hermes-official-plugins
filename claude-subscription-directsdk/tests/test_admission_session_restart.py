@@ -487,6 +487,39 @@ def test_chats_that_open_alike_do_not_disturb_each_other():
     assert again[:len(first)] == first and days(again) == [DAY_ONE, DAY_TWO, DAY_THREE]
 
 
+def test_a_job_that_opens_and_answers_alike_continues_todays_run():
+    memory = admission.DateMemory()
+    for day in (DAY_ONE, DAY_TWO, DAY_THREE):
+        assert days(send(memory, said('report', day=day))) == [day]
+        assert days(send(memory, said('report', 'OK', 'next', day=day))) == [day]
+        assert days(send(memory, said('report', 'OK', 'next', 'OK', 'last', day=day))) == [day]
+
+
+def test_a_shortened_retry_keeps_its_date():
+    memory = admission.DateMemory()
+    send(memory, said('open', 'a', 'x'))
+    send(memory, said('open', 'a', 'x', 'b', 'y'))
+    retried = send(memory, said('open', 'a', 'x', day=DAY_TWO))
+    on = send(memory, said('open', 'a', 'x', 'b', 'z', day=DAY_TWO))
+    assert on[:len(retried)] == retried and days(on) == [DAY_ONE, DAY_TWO] and on[-1] == 'z'
+
+
+def test_a_day_already_said_is_not_announced_twice():
+    memory = admission.DateMemory()
+    send(memory, said('open', 'a', 'x'))
+    replaced = send(memory, said('open', 'a', 'x', 'b', 'y', day=DAY_TWO))
+    live = send(memory, said('open', 'a', 'x', 'b', 'y', 'c', 'z', live=((7, DAY_TWO),)))
+    assert live[:len(replaced)] == replaced and days(live) == [DAY_ONE, DAY_TWO]
+
+
+def test_an_unusual_layout_of_the_same_day_is_left_alone():
+    memory = admission.DateMemory()
+    send(memory, said('open'))
+    rows = said('open', 'a', 'x') + [{'role': 'system', 'content': f"Today's date is {DAY_ONE}."}]
+    changed, _ = admission._replay_dates(rows, memory)
+    assert not changed and rows == said('open', 'a', 'x') + [{'role': 'system', 'content': f"Today's date is {DAY_ONE}."}]
+
+
 def test_a_branch_keeps_its_own_dates():
     memory = admission.DateMemory()
     send(memory, said('open', 'a', 'left', 'b', 'yes'))
@@ -507,9 +540,10 @@ def test_a_request_that_never_left_is_not_remembered():
 def test_a_text_and_its_block_list_are_the_same_row():
     result = {'type': 'tool_result', 'tool_use_id': 't'}
     rows = [{'role': 'user', 'content': [{**result, 'content': form, 'cache_control': {'type': 'ephemeral'}}]}
-            for form in ('out', [{'type': 'text', 'text': 'out'}])] + [{'role': 'user', 'content': 'out'}, {'role': 'user', 'content': [{'type': 'text', 'text': 'out'}]}]
+            for form in ('out', [{'type': 'text', 'text': 'out'}])] + [{'role': 'user', 'content': [{**result, 'content': 'out', 'is_error': False}]}] + [{'role': 'user', 'content': 'out'}, {'role': 'user', 'content': [{'type': 'text', 'text': 'out'}]}]
     keys = [admission._row_key(row) for row in rows]
-    assert keys[0] == keys[1] != keys[2] == keys[3]
+    assert keys[0] == keys[1] == keys[2] != keys[3] == keys[4]
+    assert admission._row_key({'role': 'user', 'content': [{**result, 'content': 'out', 'is_error': True}]}) != keys[0]
 
 
 def test_a_chat_in_use_keeps_its_date_memory():

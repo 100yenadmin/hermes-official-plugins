@@ -295,12 +295,13 @@ def _date_text(row, *, last=False):
 
 def _row_key(row, text=None):
     """Eight bytes naming a row by what it says: the forms a live native and a replay use for the same text (a string or
-    one text block, also inside a tool result) and cache marks make no difference."""
+    one text block, also inside a tool result, with or without `is_error: false`) and cache marks make no difference."""
     def listed(content):
         return [{'type': 'text', 'text': content}] if isinstance(content, str) else content
     blocks = [_unmarked(b) for b in listed(row['content'])]
-    blocks = [{**b, 'content': [_unmarked(c) if isinstance(c, dict) else c for c in listed(b['content']) or ()]}
-              if b.get('type') == 'tool_result' and 'content' in b else b for b in blocks]
+    blocks = [{**{k: v for k, v in b.items() if k != 'is_error' or v},
+               'content': [_unmarked(c) if isinstance(c, dict) else c for c in listed(b.get('content')) or ()]}
+              if b.get('type') == 'tool_result' else b for b in blocks]
     if text is not None:
         blocks[-1] = {'type': 'text', 'text': text}
     return hashlib.sha256(json.dumps([row['role'], blocks], ensure_ascii=False, sort_keys=True, separators=(',', ':'))
@@ -339,26 +340,31 @@ def _replay_dates(messages, memory):
         rows.append(row)
     keys = b''.join(_row_key(row, env_text[:front.start()].rstrip() if row is env else None) for row in rows)
     opened = next((i for i, row in enumerate(rows) if row['role'] == 'assistant'), None)
-    base, repeated = None, 0
+    base, repeated, best = None, 0, (-1, 0)
     if opened is not None:  # a conversation that opens takes native's layout, whatever opened alike before it
         with memory.lock:
             for sent in memory.sent:
-                # The same first answer makes it the same conversation; before that, only the opening request itself does.
-                n = _common_rows(sent[1], keys)
-                if n >= repeated and (n > opened or n == len(sent[1]) // 8):
-                    base, repeated = sent, n
+                # First a history this request continues, then the same one asked again, then one it left at some row (an
+                # edit): a job that opens and answers alike every day continues today's opening, not yesterday's run.
+                n, size = _common_rows(sent[1], keys), len(sent[1]) // 8
+                rank = (2 if n == size < len(rows) else 1 if n == size else 0, n)
+                if rank >= best and (n > opened or n == size):
+                    base, repeated, best = sent, n, rank
     if base is None:
         return False, (None, (front[0], keys, announced))
     line, dates = base[0], [date for date in base[2] if date[0] <= repeated]
-    # A live native's own rows stay where it put them; what a new native brings has no place yet.
-    dates += [date for date in announced if _LIVE_DATE.match(date[2]) and all(date[:2] != known[:2] for known in dates)]
-    dates.sort(key=lambda date: date[0])
+    first = _DATE_LINE.fullmatch(line)[1]
+    # A live native's own rows stay where it put them, unless that day is already said there; what a new native brings
+    # has no place yet.
+    for date in announced:
+        if _LIVE_DATE.match(date[2]) and date[1] != next((d[1] for d in reversed(dates) if d[0] <= date[0]), first):
+            dates = sorted(dates + [date], key=lambda d: d[0])
     _, day, text, scalar = announced[-1] if announced else (0, front[1], front[0], isinstance(env['content'], str))
-    if day != (dates[-1][1] if dates else _DATE_LINE.fullmatch(line)[1]):
+    if day != (dates[-1][1] if dates else first):
         newest = max(i for i, row in enumerate(rows) if row['role'] == 'user')
         dates = [date for date in dates if date[0] <= newest + 1] + [(newest + 1, day, text, scalar)]
-    if line == front[0] and dates == announced:
-        return False, (base if repeated == len(base[1]) // 8 else None, (line, keys, dates))
+    if line == front[0] and (dates == announced or not dates and day == first):
+        return False, (base if repeated == len(base[1]) // 8 else None, (line, keys, announced))
     updated = env_text[:front.start()] + line
     if env_block is None:
         env['content'] = updated
