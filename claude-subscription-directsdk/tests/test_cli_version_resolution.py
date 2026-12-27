@@ -116,7 +116,7 @@ def test_a_login_name_declared_as_a_provider_key_does_not_break_resolution(profi
     plugin resolves `claude`, so a raise here would take the whole provider away."""
     from hermes_cli.config import get_config_path
     get_config_path().write_text("custom_providers:\n  - name: test\n    key_env: CLAUDE_CODE_OAUTH_TOKEN\n", encoding="utf-8")
-    exe, seen = tmp_path / "claude", {}
+    exe, seen = tmp_path / ("claude.cmd" if os.name == "nt" else "claude"), {}
     exe.write_text("#!/bin/sh\n")
     exe.chmod(0o755)
 
@@ -127,7 +127,8 @@ def test_a_login_name_declared_as_a_provider_key_does_not_break_resolution(profi
     env = {"PATH": str(tmp_path), "HOME": str(tmp_path), "CLAUDE_CODE_OAUTH_TOKEN": "fixture-token"}
     d._cli_versions.clear()
     with patch.object(d.subprocess, "run", side_effect=run):
-        assert d._resolve(None, env) == [str(exe)]
+        (found,) = d._resolve(None, env)
+    assert os.path.normcase(found) == os.path.normcase(str(exe))
     assert seen["HOME"] == str(tmp_path) and "CLAUDE_CODE_OAUTH_TOKEN" not in seen
 
 

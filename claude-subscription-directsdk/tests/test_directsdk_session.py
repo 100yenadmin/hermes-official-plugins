@@ -318,7 +318,7 @@ def rig(tmp_path, monkeypatch):
     native = tmp_path / 'native.py'
     native.write_text(NATIVE)
     spawns = tmp_path / 'spawns.jsonl'
-    env = {'PATH': os.defpath, 'HOME': str(tmp_path), 'ANTHROPIC_BASE_URL': f'http://127.0.0.1:{upstream.server.server_port}',
+    env = {'PATH': os.defpath, 'HOME': str(tmp_path), 'USERPROFILE': str(tmp_path), 'ANTHROPIC_BASE_URL': f'http://127.0.0.1:{upstream.server.server_port}',
            'CLAUDE_SUBSCRIPTION_DIRECTSDK_SESSION_MODE': '1', 'SPAWNS': str(spawns)}
     clients = []
     def client(drop=(), *, api_key=None):
