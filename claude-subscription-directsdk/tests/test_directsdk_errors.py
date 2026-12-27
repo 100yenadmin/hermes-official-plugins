@@ -287,3 +287,14 @@ def test_a_signed_out_login_names_every_step_back(profile, tmp_path, pooled):
     said = str(err)
     assert 'auth login`' in said and 'send your message again' in said
     assert ('auth reset claude-subscription-directsdk' in said) is pooled
+
+
+def test_old_cli_model_refusal_falls_back_without_compressing(profile):
+    from agent.error_classifier import FailoverReason, classify_api_error
+
+    error = directsdk.ClaudeAPIError('Claude Code 2.1.354 does not support this model', status_code=400)
+    assert error.body is None
+    verdict = classify_api_error(error, provider=profile.name, model='sonnet',
+                                 approx_tokens=110_000, context_length=200_000, num_messages=100)
+    assert (verdict.reason, verdict.retryable, verdict.should_fallback, verdict.should_compress) == (
+        FailoverReason.format_error, False, True, False)

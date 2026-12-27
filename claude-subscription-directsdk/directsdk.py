@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import atexit
 import base64
-import binascii
 import copy
 from collections import OrderedDict, deque
 from contextlib import suppress
@@ -31,7 +30,7 @@ from types import SimpleNamespace
 
 try:
     from . import concurrency
-    from .admission import Admission
+    from .admission import Admission, DateMemory
     from .cli_facts import npm_modules, update_hint
     from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from .process_tree import kill_process_tree, own_process_group, unreaped
@@ -45,7 +44,7 @@ try:
     from .directsdk_setup import session_mode_enabled, session_pool, claude_guidance_enabled, settle_answers_enabled, early_opener_enabled, drop_open_turn_thinking_enabled, rebuild_boundary_mark_enabled, QUIET_TRAFFIC
 except ImportError:
     import concurrency
-    from admission import Admission
+    from admission import Admission, DateMemory
     from cli_facts import npm_modules, update_hint
     from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from process_tree import kill_process_tree, own_process_group, unreaped
@@ -101,7 +100,8 @@ class ClaudeAPIError(RuntimeError):
     """A failed upstream or native-answered request; status_code is None when there is no HTTP equivalent."""
 
     def __init__(self, message, status_code=None, *, request_id=None, resets_at=None, plan_window=None, cli=None):
-        if status_code == 400 and CLI_TOO_OLD.search(message):
+        self.cli_too_old = status_code == 400 and bool(CLI_TOO_OLD.search(message))
+        if self.cli_too_old:
             message = CLI_TOO_OLD_HINT % update_hint(cli) + ' ' + message
         request_id = _request_id(request_id)
         if request_id:
@@ -305,12 +305,19 @@ def obj(value):
 _UNPARSED_ARGUMENTS_CAP = 2000
 
 
+def _finite_argument_number(text):
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError('non-finite number')
+    return number
+
+
 def _parse_tool_arguments(args):
     """Return the wire input and, for a fallback, its reason and exact source text."""
     if not isinstance(args, str):
         return args, None
     try:
-        parsed = json.loads(args)
+        parsed = json.loads(args, parse_float=_finite_argument_number, parse_constant=_finite_argument_number)
     except ValueError as err:
         logger.warning('Malformed JSON in assistant tool_calls arguments (%s); preserving bounded raw text', err)
         return {'_unparsed_arguments': args[:_UNPARSED_ARGUMENTS_CAP]}, ('unparsed', args)
@@ -352,21 +359,27 @@ _AVIF_BRANDS = frozenset({b'avif', b'avis', b'av01'})
 _HEIC_BRANDS = frozenset({b'heic', b'heix', b'hevc', b'hevx', b'mif1', b'msf1', b'heim', b'heis'})
 
 
-def _decode_base64_prefix(data):
-    """Decode only the leading bytes needed for magic-byte sniffing; None if empty or invalid."""
+_IMAGE_ENCODINGS = OrderedDict()
+_IMAGE_ENCODINGS_LOCK = threading.Lock()
+
+
+def _validated_image_media(data):
+    """Cache validity and magic bytes' MIME by digest, keeping no image data in memory."""
     if not isinstance(data, str):
         return None
-    stripped = data.lstrip()
-    sliced = len(stripped) > 1024
-    head = ''.join(stripped[:1024].split())
-    if sliced:
-        head = head[:(min(len(head), 768) // 4) * 4]
-    if not head:
-        return None
-    try:
-        return base64.b64decode(head, validate=True)
-    except (binascii.Error, ValueError):
-        return None
+    key = hashlib.sha256(data.encode('utf-8', 'surrogatepass')).digest()
+    with _IMAGE_ENCODINGS_LOCK:
+        if key not in _IMAGE_ENCODINGS:
+            try:
+                raw = ''.join(data.split())
+                raw = base64.b64decode(raw + '=' * (-len(raw) % 4), validate=True)
+                _IMAGE_ENCODINGS[key] = (_sniff_image_media_type(raw) or '') if raw else None
+            except ValueError:
+                _IMAGE_ENCODINGS[key] = None
+        _IMAGE_ENCODINGS.move_to_end(key)
+        if len(_IMAGE_ENCODINGS) > 256:
+            _IMAGE_ENCODINGS.popitem(last=False)
+        return _IMAGE_ENCODINGS[key]
 
 
 def _sniff_image_media_type(raw):
@@ -401,13 +414,13 @@ def _normalize_base64_image(media, data, *, template=None):
     """Match base64 image media_type to actual bytes, or degrade unsendable images to a text hint
     so one mislabeled/unsupported image in history does not hard-400 every later turn."""
     declared = _normalize_declared_media_type(media)
-    raw = _decode_base64_prefix(data)
-    if raw is None:
+    sniffed = _validated_image_media(data)
+    if sniffed is None:
         hint = {'type': 'text', 'text': '[Image not attached: invalid base64 image data.]'}
         if template and 'cache_control' in template:
             hint['cache_control'] = copy.deepcopy(template['cache_control'])
         return hint
-    effective = _sniff_image_media_type(raw) or declared
+    effective = sniffed or declared
     if effective not in _ANTHROPIC_IMAGE_MEDIA_TYPES:
         hint = {'type': 'text', 'text': f'[Image not attached: unsupported image format ({effective or "unknown"}).]'}
         if template and 'cache_control' in template:
@@ -978,6 +991,22 @@ def _fast_eligible(result, admission, stopped, native_error):
 # arguments (no eager_input_streaming), as core's Anthropic transport does on the same failure. Bounded; compaction
 # starts a new conversation id, and with it streaming again.
 _BUFFER_TOOL_INPUT = OrderedDict()
+
+
+_DATE_MEMORIES = OrderedDict()
+_DATE_MEMORIES_LOCK = threading.Lock()
+
+
+def _date_memory(*key):
+    """The dates one conversation has sent (native session id, model, cache tier), for this process's lifetime. Chats
+    that open alike share it; each remembered date applies only where its own row is found."""
+    with _DATE_MEMORIES_LOCK:
+        if key not in _DATE_MEMORIES:
+            _DATE_MEMORIES[key] = DateMemory()
+        _DATE_MEMORIES.move_to_end(key)
+        if len(_DATE_MEMORIES) > 256:
+            _DATE_MEMORIES.popitem(last=False)
+        return _DATE_MEMORIES[key]
 
 
 # Log only: the row profile of the last request each conversation sent in this process, so a cold native's first
@@ -1790,6 +1819,8 @@ class Client:
                 env['ANTHROPIC_BASE_URL'] = request.admission.url
                 command = native_command(resolved, kwargs['model'], root, body, system, mcp, env)
                 session_id = conversation_session_id(system, frames)
+                if not request.admission.one_shot:
+                    request.admission.date_memory = _date_memory(session_id, kwargs['model'], env.get('CLAUDE_CODE_PROMPT_CACHE_TTL'))
                 # Streamed tool arguments stay on unless this conversation's came back invalid (#164 #221 #326).
                 request.admission.eager = session_id not in _BUFFER_TOOL_INPUT
                 command += ['--session-id', session_id]
@@ -2389,7 +2420,7 @@ class Client:
             if yielded or refused or request.cancelled.is_set() or (admission is not None and admission.used):
                 raise
             _session_log.info('session fallback: session=%s per-call after %s', session.ident[:8] + ':' + str(session.pid), type(error).__name__)
-            if spawn:
+            if spawn and session.process is not None:
                 _session_launched(error)
             yield from self._run(request, kwargs, body, manifest, names, system, frames)
         finally:
@@ -2434,6 +2465,8 @@ class Client:
         # frame, including tool-result frames (#5).
         queried = frames[-1]['message']['content']
         session.admission = relay(upstream, timeout, queried=queried, first_turn={})
+        key = (session_id, kwargs['model'], env.get('CLAUDE_CODE_PROMPT_CACHE_TTL'))
+        session.admission.date_memory = _date_memory(*key)
         # The native this rebuild retired in the checkout just before: its last row profile (log only).
         session.admission.parity_prev, session.parity_prev = getattr(session, 'parity_prev', None), None
         try:  # session.21, off by default: the rebuild mark goes at the last row equal to the retired native's request
@@ -2442,7 +2475,6 @@ class Client:
             pass
         try:  # log only: the relay records each forwarded request's profile, and a cold spawn gets its conversation's last
             # (keyed by model and cache tier too, so a delegated 5m child sharing the history never takes the chat's slot)
-            key = (session_id, kwargs['model'], env.get('CLAUDE_CODE_PROMPT_CACHE_TTL'))
             session.admission.remember = lambda profile: _remember_profile(key, session.pid, profile)
             if getattr(session, 'spawn_how', None) == 'cold':
                 session.admission.cold_prev = _last_profile(key)

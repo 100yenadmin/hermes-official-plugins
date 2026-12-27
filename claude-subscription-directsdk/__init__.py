@@ -274,6 +274,8 @@ def classify_api_error(error, **_):
         return {'reason': 'format_error', 'retryable': False, 'should_fallback': False}
     if type(error).__name__ == 'ClaudeExtraUsageBlocked':
         return _plan_limit(str(error))
+    if type(error).__name__ == 'ClaudeAPIError' and getattr(error, 'cli_too_old', False):
+        return {'reason': 'format_error', 'retryable': False, 'should_fallback': True, 'should_compress': False}
     if type(error).__name__ == 'ClaudeAPIError' and THIRD_PARTY_EXTRA_USAGE in str(error).lower():
         return _plan_limit(
             'Claude refused this request and would bill it to extra usage ("Third-party apps now draw from your '

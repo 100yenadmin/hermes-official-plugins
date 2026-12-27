@@ -270,7 +270,127 @@ def _frame_first(messages, queried, memory=None):
 # message (bare on 2.1.299, wrapped in a system-reminder on 2.1.292 and 2.1.319). Any other trailing text stays put,
 # since moving text that varies per request into the environment message would change the prefix from message 1 on
 # every request.
-_DATE_LINE = re.compile(r"(?:<system-reminder>\n)?Today's date is \d{4}-\d{2}-\d{2}\.(?:\n</system-reminder>)?")
+_DATE_LINE = re.compile(r"(?:<system-reminder>\n)?Today's date is (\d{4}-\d{2}-\d{2})\.(?:\n</system-reminder>)?")
+_ENV_DATE = re.compile(_DATE_LINE.pattern + r'\Z')
+_LIVE_DATE = re.compile(r"The date has changed\. Today's date is now (\d{4}-\d{2}-\d{2})\.")
+_MAX_DATE_ROWS = 366
+
+
+class DateMemory:
+    """Which date lines a conversation has sent: the one in its environment message, and the later ones with the row
+    each stands behind (its digest and index)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.front = None
+        self.later = []
+
+
+def _date_text(row, *, last=False):
+    content = row['content']
+    if isinstance(content, str):
+        return content, None
+    block = content[-1 if last else 0] if content else {}
+    return block.get('text', '') if block.get('type') == 'text' else '', block
+
+
+def _replay_dates(messages, memory):
+    """Keep a day change where it happened, as a live native does: it leaves the environment's date and adds a row behind
+    the newest user row. A new native brings only the new date, which in the environment message would change the
+    prefix from message 1 on and rewrite the whole chat. So the old date stays in front, and each later one goes back
+    behind its own row. Runs after reminder cleanup, so the anchors describe the rows that actually go upstream."""
+    systems = [(i, row) for i, row in enumerate(messages) if row['role'] == 'system']
+    if not systems:
+        return False
+    (_, env), *systems = systems
+    env_text, env_block = _date_text(env, last=True)
+    front = _ENV_DATE.search(env_text)
+    if front and front.start() == 0 and (env_block is None or len(env['content']) == 1):
+        return False  # A date alone is not the environment.
+    with memory.lock:
+        if memory.front is None or not any(row['role'] == 'assistant' for row in messages):
+            # A conversation that opens takes native's own layout and forgets the dates of an earlier one that opened
+            # alike: a daily job with the same prompt would otherwise collect one more date each day.
+            memory.front, memory.later = (front[1], front[0]) if front else None, []
+            return False
+        front_day, front_line = memory.front
+        dates, anchors, marks, native = [], [], [], {}
+        current = (front[1], front[0], False) if front else None
+        system_indices = {i for i, _ in systems}
+        for i, row in enumerate(messages):
+            if i in system_indices:
+                line, block = _date_text(row)
+                day = _DATE_LINE.fullmatch(line) or _LIVE_DATE.match(line)
+                if day and len(line) <= 512 and anchors and anchors[-1]['role'] == 'user':
+                    scalar = block is None
+                    whole = scalar or len(row['content']) == 1
+                    mark = row.get('cache_control') if whole else None
+                    mark = (block or {}).get('cache_control', mark)
+                    marks.append((anchors[-1]['content'], mark))
+                    native[day[1]] = (len(anchors) - 1, line, scalar)
+                    if current is None or day[1] >= current[0]:
+                        current = (day[1], line, scalar)
+                    if whole:
+                        continue
+                    row = {**row, 'content': row['content'][1:]}
+            anchors.append(row)
+        if current is None or (not memory.later and current[0] <= front_day):
+            return False
+        if not front and env_block is not None and env_block.get('type') != 'text':
+            return False
+
+        # Indexes exclude date rows, so a native that never saw them can still match repeated anchors by position.
+        digests = {}
+
+        def digest(i):
+            if i not in digests:
+                row = _plain(anchors[i])
+                if isinstance(row['content'], list):
+                    row['content'] = [_unmarked(b) for b in row['content']]
+                digests[i] = hashlib.sha256(json.dumps(dict(sorted(row.items())), ensure_ascii=False,
+                    separators=(',', ':')).encode('utf-8', 'surrogatepass')).digest()
+            return digests[i]
+
+        absent = []  # their row is not in this history; another branch of the chat may still hold it
+        for entry in memory.later:
+            day, line, scalar, key, index = entry
+            if index >= len(anchors) or digest(index) != key:
+                matches = [i for i in range(len(anchors)) if digest(i) == key]
+                if len(matches) != 1:
+                    absent.append(entry)
+                    continue
+                index = matches[0]
+            dates.append((day, line, scalar, key, index))
+        day, line, scalar = current
+        newest = dates[-1][0] if dates else front_day
+        added = day > newest
+        if added:
+            index = next((i for i in reversed(range(len(anchors))) if anchors[i]['role'] == 'user'), None)
+            if _LIVE_DATE.match(line) and day in native:
+                index = native[day][0]
+            if index is None or len(dates) == _MAX_DATE_ROWS:
+                return False
+            dates.append((day, line, scalar, digest(index), index))
+
+        updated_env = (env_text[:front.start()] if front else env_text + '\n\n') + front_line
+        if env_block is None:
+            env['content'] = updated_env
+        else:
+            env_block['text'] = updated_env
+        for blocks, mark in marks:
+            if mark is not None and isinstance(blocks, list) and blocks and isinstance(blocks[-1], dict):
+                blocks[-1].setdefault('cache_control', mark)
+        env_index = next(i for i, row in enumerate(anchors) if row is env)
+        for offset, (day, line, scalar, _, index) in enumerate(sorted(dates, key=lambda date: date[-1])):
+            content = line if scalar else [{'type': 'text', 'text': line}]
+            anchors.insert(max(index, env_index) + offset + 1, {'role': 'system', 'content': content})
+            if added and day == current[0]:
+                logging.getLogger(__name__).debug('date row added')
+            elif native.get(day) != (index, line, scalar):
+                logging.getLogger(__name__).debug('date row restored')
+        messages[:] = anchors
+        memory.later = (absent + dates)[-_MAX_DATE_ROWS:]
+        return True
 
 
 def stable_request_context(payload, queried, *, session=False):
@@ -287,6 +407,7 @@ def stable_request_context(payload, queried, *, session=False):
     dropping, not per-call stripping. If the session environment
     already contains a date (including yesterday's on rollover), leave native's date
     layout alone rather than append a second date and change its kept-alive prefix.
+    A chat's date memory is applied after breakpoint pinning cleans launch reminders.
     Assistant text/thinking, tool-result-only turns, opening-turn reminders and
     top-level system/tools are never touched.
     An already-stable or unexpectedly shaped payload forwards unchanged."""
@@ -418,7 +539,7 @@ def _keep_turn_mark(body, messages, last, target):
     return True
 
 
-def pin_message_breakpoint(payload, queried, memory=None):
+def pin_message_breakpoint(payload, queried, memory=None, *, date_memory=None):
     """Keep the recurring message ``cache_control`` on content the next request replays unchanged.
 
     Native attaches per-request context (today's date, the account-email reminder, whatever a
@@ -452,7 +573,7 @@ def pin_message_breakpoint(payload, queried, memory=None):
         blocks = [(i, j, b) for i, m in enumerate(messages) if isinstance(m.get('content'), list)
                   for j, b in enumerate(m['content'])]
         marked = [(i, j, b) for i, j, b in blocks if isinstance(b, dict) and 'cache_control' in b]
-        if not marked and not reordered:
+        if not marked and not reordered and date_memory is None:
             return payload
         last = max((i for i, m in enumerate(messages) if m.get('role') == 'assistant'), default=-1)
         stable = [(i, j, b) for i, j, b in blocks if i <= last]
@@ -474,7 +595,11 @@ def pin_message_breakpoint(payload, queried, memory=None):
             moved = [b.pop('cache_control') for b in after][0]
             target[2].setdefault('cache_control', moved)
         turn = target is not None and _keep_turn_mark(body, messages, last, target)
-        if not (reordered or folded or turn):
+        try:
+            dated = date_memory is not None and _replay_dates(messages, date_memory)
+        except Exception:
+            dated = False  # Date memory must never fail an admission.
+        if not (reordered or folded or turn or dated):
             return payload
         return json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     except (ValueError, TypeError, KeyError, AttributeError, IndexError):
@@ -1655,7 +1780,8 @@ class Handler(BaseHTTPRequestHandler):
             payload = restore_spawn_row(payload, getattr(gate, 'first_turn', None))
             payload = stable_request_context(payload, gate.queried,
                                              session=isinstance(getattr(gate, 'first_turn', None), dict))
-            payload = pin_message_breakpoint(payload, gate.queried, gate.first_turn)
+            payload = pin_message_breakpoint(payload, gate.queried, gate.first_turn,
+                                             date_memory=getattr(gate, 'date_memory', None))
             if gate.eager:
                 payload = stream_tool_input(payload)
             payload = (mark_last_equal_row if getattr(gate, 'boundary_mark', False) else mark_retired_prefix)(gate, payload)

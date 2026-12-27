@@ -382,3 +382,27 @@ def test_an_extra_usage_refusal_holds_for_a_live_session_and_follows_the_setting
         assert mode(step(client, messages)) == 'reused' and len(rig.spawned()) == 1
     finally:
         extra_usage.reset()
+
+
+def test_only_launches_that_started_a_process_count_toward_switching_session_off(rig, monkeypatch, tmp_path):
+    import errno
+
+    popen = subprocess.Popen
+    failures = iter([errno.ENOSPC, errno.EMFILE, None, None])
+    impl = tmp_path / 'exit_before_admission.py'
+    impl.write_text('raise SystemExit(2)\n')
+
+    def spawn(command, *args, **kwargs):
+        if '--max-turns' not in command:
+            failure = next(failures)
+            if failure is not None:
+                raise OSError(failure, 'synthetic launch failure')
+            command = [sys.executable, str(impl)]
+        return popen(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, 'Popen', spawn)
+    for n, expected in enumerate((0, 0, 1, 2)):
+        response = step(rig.client(), [{'role': 'user', 'content': f'launch probe {n}'}])
+        assert response.choices[0].message.content == f'echo launch probe {n}'
+        assert directsdk._session_failures == expected
+        assert directsdk._session_off is (expected == 2)
