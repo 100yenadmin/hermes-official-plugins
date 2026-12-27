@@ -393,7 +393,7 @@ def test_only_launches_that_started_a_process_count_toward_switching_session_off
     impl.write_text('raise SystemExit(2)\n')
 
     def spawn(command, *args, **kwargs):
-        if '--max-turns' not in command:
+        if '--session-id' in command and '--max-turns' not in command:  # not the taskkill of a Windows clean-up
             failure = next(failures)
             if failure is not None:
                 raise OSError(failure, 'synthetic launch failure')

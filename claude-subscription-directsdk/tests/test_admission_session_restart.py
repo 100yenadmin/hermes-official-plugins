@@ -247,7 +247,7 @@ def wire():
         if len(rows) > 1:
             date_rows.append((len(rows)-1, day, day_line))
     if day != (date_rows[-1][1] if date_rows else launch_day):
-        text = ("The date has changed. Today's date is now %s. No need to announce the new date — "
+        text = ("The date has changed. Today's date is now %s. No need to announce the new date \u2014 "
                 "the user's own clock shows it.") % day
         date_rows.append((len(rows)-1, day, text))
     env = 'Synthetic environment'
