@@ -885,8 +885,12 @@ class Request:
                 # loses the login (#864). The relay is already closed, so let it save, then kill it off this thread.
                 self.settling = threading.Thread(target=self._kill_after_refresh, args=(self.process,), daemon=True,
                                                  name='directsdk-refresh-settle')
-                self.settling.start()
-                return
+                try:
+                    self.settling.start()
+                    return
+                except RuntimeError:  # the interpreter is exiting and starts no more threads: wait here
+                    self.settling = None
+                    wait_out_refresh(self.env, lambda: unreaped(self.process))
             kill_process_tree(self.process)
 
     def _kill_after_refresh(self, process):
@@ -1098,7 +1102,7 @@ def _close_pipes(process, reader, *names):
             pipe.close()
 
 
-def _hand_off(process, admission, reader, err_drain, slot, tmp, settling=None):
+def _hand_off(process, admission, reader, err_drain, slot, tmp, settling=None, env=None):
     _draining.add(process)
 
     def drain():
@@ -1109,6 +1113,7 @@ def _hand_off(process, admission, reader, err_drain, slot, tmp, settling=None):
                 # Kanban may reap native first; its exit code is irrelevant after result.
                 process.wait(timeout=DRAIN_GRACE_S)
             except subprocess.TimeoutExpired:
+                wait_out_refresh(env, lambda: unreaped(process))  # as a cancel: it may be saving a refreshed login
                 kill_process_tree(process)
                 with suppress(subprocess.TimeoutExpired):
                     process.wait(timeout=5)
@@ -1925,7 +1930,7 @@ class Client:
                         admission = request.admission
                         request.process = None
                         request.admission = None
-                    _hand_off(p, admission, reader, err_drain, slot, tmp)
+                    _hand_off(p, admission, reader, err_drain, slot, tmp, env=request.env)
                     p = slot = None
                 else:
                     p.wait(timeout=max(.1, deadline-time.monotonic()))
@@ -2010,7 +2015,7 @@ class Client:
                 request.cancel()
                 if p is not None and request.settling is not None and unreaped(p):
                     # The caller has its cancel error now; the slot frees when this native has exited.
-                    _hand_off(p, request.admission, reader, err_drain, slot, tmp, request.settling)
+                    _hand_off(p, request.admission, reader, err_drain, slot, tmp, request.settling, request.env)
                     p = slot = request.admission = None
                 if request.admission is not None:
                     request.admission.close()

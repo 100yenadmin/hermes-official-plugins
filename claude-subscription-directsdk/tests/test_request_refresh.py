@@ -83,6 +83,39 @@ def test_cancel_lets_claude_code_save_the_refreshed_login(tmp_path):
             psutil.Process(pid).kill()
 
 
+def test_a_claude_code_that_answered_and_lingers_saves_its_refreshed_login_before_it_is_ended(tmp_path, monkeypatch):
+    """The drain after a returned answer ends a native that has not exited within its grace."""
+    from types import SimpleNamespace
+    monkeypatch.setattr(directsdk, "DRAIN_GRACE_S", 0.3)
+    config, script, log = tmp_path / "login", tmp_path / "claude.py", tmp_path / "pid"
+    config.mkdir()
+    script.write_text(REFRESHING_TURN, encoding="utf-8")
+    env = {"PATH": os.defpath, "HOME": str(tmp_path), "CLAUDE_CONFIG_DIR": str(config), "TURN_LOG": str(log), "REFRESH_S": "2"}
+    process = subprocess.Popen([sys.executable, str(script)], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, **directsdk.own_process_group())
+    _until(lambda: log.exists() and log.read_text(), 20, "the fake claude never started")
+    done, over = threading.Event(), threading.Thread(target=lambda: None)
+    over.start()
+    directsdk._hand_off(process, SimpleNamespace(close=lambda: None), over, over, SimpleNamespace(release=done.set), str(tmp_path / "gone"), env=env)
+    assert done.wait(20) and process.poll() is not None
+    assert json.loads((config / ".credentials.json").read_text())["claudeAiOauth"]["refreshToken"] == "rotated"
+
+
+def test_a_cancel_that_cannot_start_a_thread_still_saves_the_login_and_ends_claude(tmp_path, monkeypatch):
+    config, client, thread, errors, pid = _start(tmp_path, 1)
+    start = threading.Thread.start
+
+    def refused(self):
+        if self.name == "directsdk-refresh-settle":
+            raise RuntimeError("can't create new thread at interpreter shutdown")
+        start(self)
+    monkeypatch.setattr(threading.Thread, "start", refused)
+    client.cancel()
+    _until(lambda: not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE, 10, "claude outlived the cancel")
+    assert json.loads((config / ".credentials.json").read_text())["claudeAiOauth"]["refreshToken"] == "rotated"
+    thread.join(20)
+
+
 def test_a_refresh_that_never_ends_still_ends_the_cancelled_claude(tmp_path, monkeypatch):
     import directsdk_setup
     monkeypatch.setattr(directsdk_setup, "_REFRESH_LOCK_STALE_S", 1)
