@@ -189,6 +189,38 @@ NATIVE_ERROR_STATUS = {
 STREAM_ERROR_STATUS = {'rate_limit_error': 429, 'overloaded_error': 529, 'api_error': 500, 'timeout_error': 504}
 
 
+def _upstream_error(admission, native_error, cli, exited=None):
+    """The error for a request that brought back no whole answer, per call and in a session alike. ``exited`` says how
+    native ended when it did so without a word of its own."""
+    # Native's last error is the admission denial; name the first attempt's outcome so reports are diagnosable.
+    failure = ''
+    if admission.failure:
+        failure = f', relay failure {admission.failure}'
+        if admission.failure_source:
+            failure += f' during {admission.failure_source}'
+    first = ('first' if admission.used else 'no') + f' upstream attempt: status {admission.status}, capture ' + ('complete' if admission.capture.complete else 'incomplete') + failure + f', native retries denied: {admission.denied}'
+    if admission.error_text():
+        first += ', upstream said: ' + admission.error_text()[:500]
+    # The first attempt's real HTTP status; a 200 cut short or a relay failure has none.
+    status = admission.status if isinstance(admission.status, int) and admission.status >= 400 else \
+        STREAM_ERROR_STATUS.get(str(admission.capture.error.get('type')))
+    said, failed = native_error, admission.failure
+    if failed and said and 'ANTHROPIC_BASE_URL' in said:
+        # Native saw only this relay hang up and blames "the gateway", which is this relay.
+        said = ('Could not reach ' if admission.failure_source == 'upstream_connect' else 'Lost the connection to ') + str(admission.upstream.hostname)
+    elif not failed and not said and status is None and exited:
+        said = exited
+    elif not failed and admission.status == 200 and not admission.capture.error:
+        failed = 'IncompleteRead'  # the stream just stopped, with no fault to name
+    message = f'Incomplete upstream response ({first})' + (': ' + said if said else '')
+    phrase = transport_phrase(failed)
+    if phrase and phrase not in message.lower():
+        # Keep the transport class visible to core's message-based classifier.
+        message += f' [{phrase}]'
+    return ClaudeAPIError(message, status, request_id=admission.request_id, resets_at=admission.reset_at,
+                          plan_window=admission.plan_window, cli=cli)
+
+
 CARRIER = 'claude-subscription-directsdk-experimental.native_assistant'
 PREFIX = 'mcp__hermes__'
 # Claude-only notes for agent steps (requests with tools), at the end of the joined system text: the session id and
@@ -1889,33 +1921,8 @@ class Client:
                     raise RuntimeError('Claude request cancelled')
                 if admission.used:
                     if admission.status != 200 or not admission.capture.complete:
-                        # Native's last error is the admission denial; name the first attempt's outcome so reports are diagnosable.
-                        failure = ''
-                        if admission.failure:
-                            failure = f', relay failure {admission.failure}'
-                            if admission.failure_source:
-                                failure += f' during {admission.failure_source}'
-                        first = f'first upstream attempt: status {admission.status}, capture ' + ('complete' if admission.capture.complete else 'incomplete') + failure + f', native retries denied: {admission.denied}'
-                        if admission.error_text():
-                            first += ', upstream said: ' + admission.error_text()[:500]
-                        # The first attempt's real HTTP status; a 200 cut short or a relay failure has none.
-                        status = admission.status if isinstance(admission.status, int) and admission.status >= 400 else \
-                            STREAM_ERROR_STATUS.get(str(admission.capture.error.get('type')))
-                        said, failed = native_error, admission.failure
-                        if failed and said and 'ANTHROPIC_BASE_URL' in said:
-                            # Native saw only this relay hang up and blames "the gateway", which is this relay.
-                            said = ('Could not reach ' if admission.failure_source == 'upstream_connect' else 'Lost the connection to ') + str(admission.upstream.hostname)
-                        elif not failed and not said and status is None:
-                            said = f'Claude Code exited ({proc_returncode}) before the answer was complete{_stderr_tail(native_stderr)}'
-                        elif not failed and admission.status == 200 and not admission.capture.error:
-                            failed = 'IncompleteRead'  # the stream just stopped, with no fault to name
-                        message = f'Incomplete upstream response ({first})' + (': ' + said if said else '')
-                        phrase = transport_phrase(failed)
-                        if phrase and phrase not in message.lower():
-                            # Keep the transport class visible to core's message-based classifier.
-                            message += f' [{phrase}]'
-                        raise ClaudeAPIError(message, status, request_id=admission.request_id, resets_at=admission.reset_at,
-                                             plan_window=admission.plan_window, cli=resolved[0])
+                        raise _upstream_error(admission, native_error, resolved[0],
+                                              f'Claude Code exited ({proc_returncode}) before the answer was complete{_stderr_tail(native_stderr)}')
                     assistants = [admission.capture.message]
                     stopped = True
                 native_failure_handled = admission.denied or (admission.used and assistants[0].get('stop_reason') == 'refusal')
@@ -2100,12 +2107,27 @@ class Client:
             emitted, native_error, native_error_code, final = '', None, None, None
             rate_limit = rejected_reset = rejected_window = None
             handed, opener_attempted, stopped = None, False, False
+            unfinished = exited = None
             # Tool calls reach Hermes as native writes them, as on the per-call path (#164 #221 #326).
             tool_stream = _ToolStream(hermes_names)
             while True:
-                event = session.receive(request, timeout)
+                # As per call: a whole answer native has passed on stands, also when native then hangs or dies without
+                # its result line. Tool rounds end at message_stop below and never wait for one.
+                answered = _answered(session.admission, stopped, native_error)
+                try:
+                    event = session.receive(request, min(timeout, RESULT_GRACE_S) if answered else timeout)
+                except (RuntimeError, TimeoutError):
+                    if request.cancelled.is_set() or not answered:
+                        raise
+                    unfinished = 'hung'
+                    break
                 if event is None:
-                    raise RuntimeError('Native exited during a session step')
+                    exited = f'Claude Code exited ({session.process.returncode}) before the answer was complete'
+                    if answered:
+                        unfinished = f'exited ({session.process.returncode})'
+                    elif not session.admission.used or session.admission.capture.complete:
+                        raise RuntimeError('Native exited during a session step')
+                    break
                 if spawn and not launched and session.admission.used:
                     # The launch reached admission: count it now, before any streaming, so another chat's failed launch
                     # meanwhile cannot switch session mode off on a stale streak.
@@ -2118,6 +2140,12 @@ class Client:
                 elif kind == 'result':
                     final = event
                     break
+                elif kind == 'assistant' and session.admission.capture.unstreamed:
+                    # No message_stop follows an answer that came back unstreamed: native passes it on as this message,
+                    # then parks its tool calls as after a streamed one.
+                    stopped = True
+                    if _ends_step(session.admission.capture.message):
+                        break
                 elif kind == 'user' and results:
                     # Native echoes each MCP result as it entered its own history.
                     for block in event.get('message', {}).get('content') or []:
@@ -2174,8 +2202,7 @@ class Client:
                         # Native now calls the hermes MCP tools; they park until the next step brings results.
                         # It runs the complete calls of a turn cut off at max_tokens too, so that turn ends the step.
                         # A refusal ends the step too: its session is never reused (below).
-                        if capture.complete and (capture.message.get('stop_reason') in ('tool_use', 'refusal')
-                                                 or any(b.get('type') == 'tool_use' for b in capture.message['content'])):
+                        if capture.complete and _ends_step(capture.message):
                             break
                     elif native['type'] != 'ping':
                         # The model is working but has nothing to show (tool-call arguments, signatures, block
@@ -2184,6 +2211,8 @@ class Client:
                         # step that showed nothing may still fall back per-call before admission.
                         yield self._chunk(kwargs['model'], {})
             admission = session.admission
+            if unfinished:
+                logger.warning('Claude Code %s after a complete answer, without its result line; the answer is kept', unfinished)
             if native_error_code == 'authentication_failed' and not admission.used:
                 # Name what was tried, as per-call does (#47): native looked for ~/.claude under the child's own HOME.
                 home = env.get('HOME') or env.get('USERPROFILE')
@@ -2201,27 +2230,16 @@ class Client:
                 if native_error_code == 'rate_limit' and rejected_reset is not None:
                     raise ClaudeAPIError('Native API error: ' + native_error, native_status,
                                          resets_at=rejected_reset, plan_window=rejected_window)
-                raise ClaudeAPIError('Native API error: ' + native_error, native_status)
+                raise ClaudeAPIError('Native API error: ' + native_error, native_status, cli=resolved[0])
             if not admission.used or admission.status != 200 or not admission.capture.complete:
-                first_attempt = f'upstream used: {admission.used}, status {admission.status}, capture ' + ('complete' if admission.capture.complete else 'incomplete') + (f', relay failure {admission.failure}' if admission.failure else '') + f', native retries denied: {admission.denied}'
-                if admission.error_text():
-                    first_attempt += ', upstream said: ' + admission.error_text()[:500]
-                status = admission.status if isinstance(admission.status, int) and admission.status >= 400 else None
-                message = f'Incomplete upstream response ({first_attempt})' + (': ' + native_error if native_error else '')
-                phrase = transport_phrase(admission.failure)
-                if phrase and phrase not in message.lower():
-                    # Keep the transport class visible to core's message-based classifier, as per-call does (main b1d956b).
-                    message += f' [{phrase}]'
-                # A used-up plan window's reopening, as per-call carries it (main 72eb3b8).
-                raise ClaudeAPIError(message, status, request_id=admission.request_id, resets_at=admission.reset_at,
-                                     plan_window=admission.plan_window)
+                raise _upstream_error(admission, native_error, resolved[0], exited)
             assistant = admission.capture.message
             refused = assistant.get('stop_reason') == 'refusal'
             # A denied native retry, a native error or a refusal leaves native's own state unknown: answer, then rebuild next step.
-            poisoned = refused or bool(admission.denied or native_error) or (final is not None and (final.get('is_error') or final.get('subtype') != 'success'))
-            if poisoned and not refused and not admission.denied:
+            poisoned = refused or bool(admission.denied or native_error or unfinished) or (final is not None and (final.get('is_error') or final.get('subtype') != 'success'))
+            if poisoned and not refused and not admission.denied and not unfinished:
                 why = 'native-error'
-                raise ClaudeAPIError('Native API error: ' + (native_error or str(final.get('subtype'))), NATIVE_ERROR_STATUS.get(str(native_error_code)))
+                raise ClaudeAPIError('Native API error: ' + (native_error or str(final.get('subtype'))), NATIVE_ERROR_STATUS.get(str(native_error_code)), cli=resolved[0])
             # Native persisted or truncated a result it got over MCP: its history keeps that rewrite, so answer, then replay
             # next step. Intact results in another order are unrestored too, and keep the session.
             # A round with images is compared whatever the relay restored: it repairs only the newest row, and native
@@ -2258,7 +2276,7 @@ class Client:
             poisoned = poisoned or (bool(calls) and assistant.get('stop_reason') != 'tool_use')
             # Which of the conditions above fired, for the kill line only (lossy has its own kill reason).
             why = '+'.join(word for word, hit in (
-                ('refusal', refused), ('denied', admission.denied),
+                ('refusal', refused), ('denied', admission.denied), ('no-result-line', unfinished),
                 ('native-error', native_error or (final is not None and (final.get('is_error') or final.get('subtype') != 'success'))),
                 ('unparsed', admission.capture.unparsed), ('lenient-tool-input', lenient), ('not-offered', not offered),
                 ('stop-mismatch', calls and assistant.get('stop_reason') != 'tool_use')) if hit)
@@ -2827,6 +2845,11 @@ def _session_oversize(message):
 
 def _session_idle_limit(session):
     return SESSION_IDLE_SECONDS if session.expect == 'user' else max(SESSION_IDLE_SECONDS, SESSION_PARKED_IDLE_SECONDS)
+
+
+def _ends_step(message):
+    """Whether native's turn stops here for Hermes: it now calls its tools, or it was refused."""
+    return message.get('stop_reason') in ('tool_use', 'refusal') or any(b.get('type') == 'tool_use' for b in message['content'])
 
 
 def _native_text(content):

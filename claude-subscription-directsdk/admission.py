@@ -1220,6 +1220,7 @@ class Capture:
         self.unparsed_calls = []
         # The error Anthropic sent inside a 200 stream: its headers were out before the fault (overload, limit).
         self.error = {}
+        self.unstreamed = False
 
     def feed(self, chunk):
         self.pending += self.decoder.decode(chunk)
@@ -1297,7 +1298,7 @@ class Capture:
         except ValueError:
             return
         if isinstance(message, dict) and message.get('stop_reason') and isinstance(message.get('content'), list):
-            self.message, self.complete = message, True
+            self.message, self.complete, self.unstreamed = message, True, True
 
     def _stop(self, event):
         for index in sorted(self.unparsed, reverse=True):
