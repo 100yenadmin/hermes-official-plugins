@@ -358,3 +358,27 @@ def test_session_folders_of_killed_processes_are_swept_and_a_live_ones_is_not(ri
     assert mode(step(rig.client(), messages)) == 'reused'
     directsdk._sweep_dead_requests()
     assert session.root.exists() and all(folder.exists() for folder in kept)
+
+
+def test_an_extra_usage_refusal_holds_for_a_live_session_and_follows_the_setting_at_once(rig, monkeypatch):
+    import directsdk_setup
+    import extra_usage
+    settings = {'extra_usage': 'stop'}
+    monkeypatch.setattr(directsdk_setup, '_setting', lambda key, default=None: settings.get(key, default))
+    room = {'extra_usage': {'is_enabled': True}, 'limits': [{'kind': 'session', 'percent': 20}]}
+    monkeypatch.setattr(directsdk_setup, '_ask_usage', lambda *args: (room, None))
+    extra_usage.reset()
+    client = rig.client()
+    messages = [{'role': 'user', 'content': 'hello'}]
+    messages += [as_history(step(client, messages)), {'role': 'user', 'content': 'next'}]
+    try:
+        report = lambda over: directsdk.observe_rate_limit(client.env, {'using_overage': over, 'window': 'five_hour', 'resets_at': time.time() + 3600})
+        report(True)
+        report(False)  # from a turn that began under the limit
+        with pytest.raises(extra_usage.ClaudeExtraUsageBlocked):
+            step(client, messages)
+        assert len(rig.upstream.bodies) == 1
+        settings['extra_usage'] = 'allow'
+        assert mode(step(client, messages)) == 'reused' and len(rig.spawned()) == 1
+    finally:
+        extra_usage.reset()
