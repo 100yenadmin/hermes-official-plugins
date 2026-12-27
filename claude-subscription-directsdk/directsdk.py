@@ -2416,7 +2416,8 @@ class Client:
             if request.cancelled.is_set():
                 raise RuntimeError('Claude request cancelled')
             session.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding='utf-8', cwd=self._workdir(), env=env, **own_process_group())
-            request.process, request.admission = session.process, session.admission
+            session.env = env
+            request.process, request.admission, request.env = session.process, session.admission, env
         session.request = request
         session.pid = session.process.pid
         if dropped:
@@ -2840,7 +2841,7 @@ class NativeSession:
         self.pool_scope = self.pooled_login = None
         self.effort = None  # the effort native was launched at, which it keeps for life (``_ident_body``)
         self.consumed, self.expect = [], None
-        self.process = self.admission = self.root = self.pid = None
+        self.process = self.admission = self.root = self.pid = self.env = None
         self.manifest = []
         self.events = queue.Queue()
         self.lock = threading.Lock()  # stdin writes and the parked/results tables
@@ -2871,7 +2872,7 @@ class NativeSession:
             if request.cancelled.is_set():
                 raise RuntimeError('Claude request cancelled')
             self.request = request
-            request.process, request.admission = self.process, self.admission
+            request.process, request.admission, request.env = self.process, self.admission, self.env
 
     @staticmethod
     def detach(request):
@@ -2889,6 +2890,7 @@ class NativeSession:
         def cancel():
             self.io_cancelled.set()
             self.admission.abort()
+            wait_out_refresh(self.env, lambda: unreaped(self.process))
             kill_process_tree(self.process)
         send_native(self.process, json.dumps(row, allow_nan=False) + '\n', self.admission.timeout, cancel,
                     lambda: self.io_cancelled.is_set() or (request is not None and request.process is self.process and request.cancelled.is_set()))
@@ -2986,7 +2988,21 @@ class NativeSession:
                 return
             self.killed = True
         _session_log.info('session kill: session=%s reason=%s%s', self.ident[:8] + ':' + str(self.pid), reason, f' why={why}' if why else '')
+        if self.process is not None and refresh_in_flight(self.env) and unreaped(self.process):
+            # As Request.cancel: killed now, native would lose the login it is refreshing (#864). The relay closes at
+            # once, the rest follows off this thread; _kill_draining waits for it when Hermes exits.
+            _session_log.info('session kill: session=%s waits for Claude Code to save its refreshed login', self.ident[:8] + ':' + str(self.pid))
+            self.admission.abort()
+            try:
+                threading.Thread(target=self._end, daemon=True, name='directsdk-refresh-settle').start()
+                return
+            except RuntimeError:
+                pass  # the interpreter is exiting and starts no more threads: wait here
+        self._end()
+
+    def _end(self):
         if self.process is not None:
+            wait_out_refresh(self.env, lambda: unreaped(self.process))
             kill_process_tree(self.process)
             try:
                 self.process.wait(timeout=5)

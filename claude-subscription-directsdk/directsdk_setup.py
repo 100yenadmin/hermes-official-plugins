@@ -950,7 +950,7 @@ def refresh_in_flight(env):
 def wait_out_refresh(env, running):
     """Wait while ``running()`` and a live Claude Code holds the refresh lock, for at most the lock's stale window."""
     settle = time.monotonic() + _REFRESH_LOCK_STALE_S
-    while running() and _refresh_in_flight(env) and time.monotonic() < settle:
+    while running() and refresh_in_flight(env) and time.monotonic() < settle:
         time.sleep(0.1)
 
 
