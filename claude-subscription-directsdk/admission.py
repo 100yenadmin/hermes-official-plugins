@@ -41,6 +41,7 @@ UPSTREAM_IDLE_SECONDS = 180
 # Probe a quiet upstream socket so a dead path fails in ~30 s instead of waiting on TCP retransmits.
 KEEPALIVE = (('TCP_KEEPIDLE', 15), ('TCP_KEEPALIVE', 15), ('TCP_KEEPINTVL', 5), ('TCP_KEEPCNT', 3))
 GZIP_HOSTS = ('api.anthropic.com',)
+STREAMING_HOSTS = ('api.anthropic.com',)
 _gzip_latched = None
 _GZIP_CA_ENV = ('SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE', 'NODE_EXTRA_CA_CERTS')
 # Claude Code 2.1.302's origin-400 test. JavaScript's `$` never matches before a trailing newline, hence `\Z`;
@@ -1221,12 +1222,11 @@ class Capture:
         self.events = 0  # all but pings
         self.part = None  # the newest content block's type
 
-    def must_flow(self, eager):
+    def must_flow(self):
         """Whether the answer is where events follow each other closely: in or right after a text or a tool call.
 
-        Not before the first part, nor while Claude thinks; nor in a call whose arguments are not streamed (``eager``
-        off), which the API sends in one piece once they are complete."""
-        return self.part == 'text' or (self.part == 'tool_use' and eager)
+        Not before the first part, nor while Claude thinks."""
+        return self.part in ('text', 'tool_use')
 
     def feed(self, chunk):
         self.pending += self.decoder.decode(chunk)
@@ -1695,12 +1695,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Connection', 'close')
             self.end_headers()
             idle = min(gate.timeout, UPSTREAM_IDLE_SECONDS)
+            # Only where tool arguments are known to stream: a gateway (``upstream_url``) may ignore that wish, and
+            # without it a large call arrives in one piece after nothing but pings.
+            streams = gate.eager and target.hostname in STREAMING_HOSTS
             events, moved = 0, time.monotonic()
             while True:
                 stage = 'upstream_read'
                 if gate.capture.events != events:
                     events, moved = gate.capture.events, time.monotonic()
-                left = moved + idle - time.monotonic() if gate.capture.must_flow(gate.eager) else idle
+                left = moved + idle - time.monotonic() if streams and gate.capture.must_flow() else idle
                 if left <= 0:
                     raise UpstreamIdle(f'only pings in the middle of an answer for {idle:g} s')
                 if not response.isclosed():

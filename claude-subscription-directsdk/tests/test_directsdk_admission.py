@@ -686,20 +686,28 @@ CALL = {'type':'tool_use','id':'toolu_1','name':'mcp__hermes__probe','input':{}}
 THINKING = {'type':'thinking','thinking':'','signature':''}
 
 
-@pytest.mark.parametrize('parts, eager, dead', [
-    ([(TEXT, False)], True, True),                     # in the middle of a text
-    ([(TEXT, True), (CALL, False)], True, True),       # in the middle of a call's arguments
-    ([(TEXT, True), (CALL, True)], True, True),        # after a finished call
-    ([(TEXT, True), (CALL, False)], False, False),     # arguments that are not streamed arrive at the end, in one piece
-    ([(TEXT, True), (THINKING, False)], True, False),  # Claude is thinking
-    ([(THINKING, True)], True, False),                 # thinking just ended; nothing shown yet
-    ([], True, False)])                                # nothing has come yet
-def test_an_answer_that_stops_while_pings_go_on_is_dead_only_where_events_must_flow(monkeypatch, parts, eager, dead):
+LETTER = {'type':'text_delta','text':'a'}
+LETTERS = {'type':'input_json_delta','partial_json':'a'}
+
+
+@pytest.mark.parametrize('parts, then, eager, host, dead', [
+    ([(TEXT, False)], None, True, '127.0.0.1', True),                      # in the middle of a text
+    ([(TEXT, True), (CALL, False)], None, True, '127.0.0.1', True),        # in the middle of a call's arguments
+    ([(TEXT, True), (CALL, True)], None, True, '127.0.0.1', True),         # after a finished call
+    ([(TEXT, False)], LETTER, True, '127.0.0.1', False),                   # a long text that goes on
+    ([(TEXT, True), (CALL, False)], LETTERS, True, '127.0.0.1', False),    # a large argument that goes on
+    ([(TEXT, True), (CALL, False)], None, False, '127.0.0.1', False),      # arguments that are not streamed come in one piece
+    ([(TEXT, True), (CALL, False)], None, True, 'api.anthropic.com', False),  # this peer is a gateway: it may not stream them
+    ([(TEXT, True), (THINKING, False)], None, True, '127.0.0.1', False),   # Claude is thinking
+    ([(THINKING, True)], None, True, '127.0.0.1', False),                  # thinking just ended; nothing shown yet
+    ([], None, True, '127.0.0.1', False)])                                 # nothing has come yet
+def test_an_answer_that_stops_while_pings_go_on_is_dead_only_where_events_must_flow(monkeypatch, parts, then, eager, host, dead):
     """27 December 2026: an answer stopped after a text and two begun calls, pings kept coming, and Hermes waited 900 s."""
     import http.client, time
     from urllib.parse import urlsplit
     import admission
-    monkeypatch.setattr(admission, 'UPSTREAM_IDLE_SECONDS', .6)
+    monkeypatch.setattr(admission, 'UPSTREAM_IDLE_SECONDS', 1)
+    monkeypatch.setattr(admission, 'STREAMING_HOSTS', (host,))
     usage = {'input_tokens':0, 'output_tokens':0}
     class Peer(BaseHTTPRequestHandler):
         def log_message(self, *args): pass
@@ -712,8 +720,8 @@ def test_an_answer_that_stops_while_pings_go_on_is_dead_only_where_events_must_f
                 send({'type':'content_block_start','index':index,'content_block':block})
                 if ended: send({'type':'content_block_stop','index':index})
             try:
-                for _ in range(20):  # 2 s of pings, more than three times the patched bound
-                    time.sleep(.1); send({'type':'ping'})
+                for _ in range(25):  # 2.5 s, more than twice the patched bound
+                    time.sleep(.1); send({'type':'content_block_delta','index':len(parts)-1,'delta':then} if then else {'type':'ping'})
             except OSError: pass
     peer=ThreadingHTTPServer(('127.0.0.1',0),Peer)
     thread=threading.Thread(target=peer.serve_forever,daemon=True); thread.start()
