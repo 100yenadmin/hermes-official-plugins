@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.11+session.29] - Unreleased
+
+- **Long chats no longer lose their cache once a night.** The first new Claude Code process after midnight put the new date in front of the whole chat, so everything behind it was written to the cache again. Now the old date stays in front and the new one is added where the day changed, as Claude Code itself does it while it runs. After a restart of Hermes on a new day one rewrite is still possible.
+- When a model needs a newer Claude Code, Hermes can use a configured fallback and keeps the chat history intact.
+- A failed attempt to start Claude Code, such as when disk space or file handles run out, no longer counts toward turning off session mode.
+- Old tool calls with invalid numbers can be replayed, and pictures with damaged encoding appear as a short note.
+
 ## [0.5.11+session.28] - Unreleased
 
 Upstream 0.5.11, in both modes. Where session mode has a path of its own, the fix is there too.

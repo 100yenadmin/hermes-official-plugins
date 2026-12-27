@@ -257,3 +257,14 @@ def test_pictures_with_the_right_label_and_text_keep_their_exact_bytes():
     for content in ('text', [{'type': 'text', 'text': 'a', 'citations': []}], [{'type': 'tool_result', 'tool_use_id': 'a', 'content': 'b'}],
                     [{'type': 'tool_result', 'content': [{'text': 'b', 'type': 'text'}], 'tool_use_id': 'a'}]):
         assert json.dumps(directsdk.content_blocks(content)) == json.dumps(content if isinstance(content, list) else [{'type': 'text', 'text': content}])
+
+
+def test_valid_image_header_cannot_hide_damaged_base64_in_history():
+    valid = png(extra=3000)
+    # Native accepts whitespace. Keep the full encoding of the valid image as given.
+    spaced = valid[:1800] + ' \t\r\n' + valid[1800:]
+    damaged = spaced[:2500] + '!' + spaced[2501:]
+    for _ in range(2):
+        bad, good = directsdk.content_blocks([picture(damaged), picture(spaced)])
+        assert bad == {'type': 'text', 'text': '[Image not attached: invalid base64 image data.]'}
+        assert good['source']['data'] == spaced

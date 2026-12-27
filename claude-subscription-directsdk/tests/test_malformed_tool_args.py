@@ -120,3 +120,18 @@ def test_prepare_history_wraps_json_that_is_not_an_object():
         ]
         _system, frames = directsdk.prepare_history(messages)
         assert frames[1]["message"]["content"][0]["input"] == {"_unparsed_arguments": raw}
+
+
+@pytest.mark.parametrize("number", ["1e400", "-1e400", "NaN", "Infinity"])
+def test_non_finite_historical_tool_arguments_replay_as_bounded_text(number):
+    raw = '{"nested":[{"value":' + number + '}],"extra":"' + 'x' * 2200 + '"}'
+    history = [
+        {"role": "user", "content": "run probe"},
+        {"role": "assistant", "tool_calls": [
+            {"id": "toolu_fixture", "function": {"name": "probe", "arguments": raw}}]},
+        {"role": "tool", "tool_call_id": "toolu_fixture", "content": "ok"},
+    ]
+    _, frames = directsdk.prepare_history(history)
+    # Native's replay serializes with allow_nan=False.
+    json.dumps(frames, allow_nan=False)
+    assert frames[1]["message"]["content"][0]["input"] == {"_unparsed_arguments": raw[:2000]}
