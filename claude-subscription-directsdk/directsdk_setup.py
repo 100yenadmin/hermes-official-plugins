@@ -205,7 +205,7 @@ def _version_env(env):
 
     The probe only needs to start the binary, not a login or a backend override, so it gets a scrubbed copy of
     ``env``; the caller's mapping is left as it was (#1046). It uses no login, so one the scrub would refuse as
-    ambiguous is only dropped here: a raise would end the plugin's import, which resolves `claude`.
+    ambiguous is only dropped here. Never run it while the plugin loads (see ``_found`` in ``__init__.py``).
     """
     return scrub_hermes_internal_env(drop_api_credentials(dict(env)), login=False)
 

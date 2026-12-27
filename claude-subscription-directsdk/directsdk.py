@@ -1890,6 +1890,8 @@ class Client:
                             native_error, native_error_code = detail, event.get('error')
                         else:
                             assistants.append(event['message'])
+                            # No message_stop follows an answer that came back unstreamed (as in the session step).
+                            stopped = stopped or request.admission.capture.unstreamed
                     elif kind == 'result':
                         results.append(event)
                         if _fast_eligible(event, request.admission, stopped, native_error):

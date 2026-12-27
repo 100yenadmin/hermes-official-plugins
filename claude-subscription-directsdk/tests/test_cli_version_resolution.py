@@ -7,6 +7,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+import pytest
+
 import directsdk_setup as d
 from unittest.mock import patch
 
@@ -127,3 +129,23 @@ def test_a_login_name_declared_as_a_provider_key_does_not_break_resolution(profi
     with patch.object(d.subprocess, "run", side_effect=run):
         assert d._resolve(None, env) == [str(exe)]
     assert seen["HOME"] == str(tmp_path) and "CLAUDE_CODE_OAUTH_TOKEN" not in seen
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the stand-in CLI is a shell script")
+def test_loading_the_plugin_starts_no_claude_and_leaves_cores_child_env_rules_alone(tmp_path):
+    """Hermes loads plugins while it is still starting. Importing its child-env rules there builds their list of blocked
+    provider keys before the providers are known, and it stays short for the whole process (found before 0.5.11+session.28)."""
+    import subprocess
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ran, claude = tmp_path / "ran", tmp_path / "bin" / "claude"
+    claude.parent.mkdir()
+    claude.write_text(f'#!/bin/sh\necho x >> "{ran}"\necho "2.1.358 (Claude Code)"\n', encoding="utf-8")
+    claude.chmod(0o755)
+    code = ("import importlib.util, sys; spec = importlib.util.spec_from_file_location('plug', sys.argv[1] + '/__init__.py', "
+            "submodule_search_locations=[sys.argv[1]]); mod = importlib.util.module_from_spec(spec); sys.modules['plug'] = mod; "
+            "spec.loader.exec_module(mod); print(mod._process_command, [m for m in sys.modules if m.endswith('local_env_policy')])")
+    env = {"PATH": f"{claude.parent}{os.pathsep}{os.defpath}", "HOME": str(tmp_path), "HERMES_HOME": str(tmp_path / "hermes"),
+           "PYTHONPATH": os.pathsep.join(sys.path), "HERMES_DISABLE_LAZY_INSTALLS": "1"}
+    out = subprocess.run([sys.executable, "-c", code, root], env=env, capture_output=True, text=True, timeout=60)
+    assert out.stdout.split("\n")[-2] == "claude []", out.stdout + out.stderr
+    assert not ran.exists(), "loading the plugin started Claude Code"
