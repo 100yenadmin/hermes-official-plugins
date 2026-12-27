@@ -1,6 +1,7 @@
 """Session native replacements preserve the completed tool-loop prefix (#84)."""
 import copy
 import json
+import random
 
 import pytest
 
@@ -433,7 +434,7 @@ def said(*texts, day=DAY_ONE, live=()):
     """A request as native builds it: texts take turns (user first), the environment behind the first one. `day` is the
     environment's date; `live` holds (texts before it, day) of the rows a running native adds itself."""
     rows = [{'role': 'assistant' if i % 2 else 'user', 'content': [{'type': 'text', 'text': text}]} for i, text in enumerate(texts)]
-    for at, new in sorted(live, reverse=True):
+    for at, new in reversed(live):
         rows.insert(at, {'role': 'system', 'content': f"The date has changed. Today's date is now {new}. No need to announce it."})
     rows.insert(1, {'role': 'system', 'content': f"Env\n\nToday's date is {day}."})
     return rows
@@ -495,6 +496,16 @@ def test_a_job_that_opens_and_answers_alike_continues_todays_run():
         assert days(send(memory, said('report', 'OK', 'next', 'OK', 'last', day=day))) == [day]
 
 
+def test_a_retry_is_not_taken_for_another_chat_that_opened_alike():
+    memory = admission.DateMemory()
+    send(memory, said('report'))
+    send(memory, said('report', 'a', 'x'))
+    send(memory, said('report', day=DAY_TWO))
+    resumed = send(memory, said('report', 'a', 'x', 'b', 'y', day=DAY_TWO))
+    assert days(resumed) == [DAY_ONE, DAY_TWO]
+    assert send(memory, said('report', 'a', 'x', 'b', 'y', day=DAY_TWO)) == resumed
+
+
 def test_a_shortened_retry_keeps_its_date():
     memory = admission.DateMemory()
     send(memory, said('open', 'a', 'x'))
@@ -535,6 +546,32 @@ def test_a_request_that_never_left_is_not_remembered():
     send(memory, said('open', 'a', 'more'))
     send(memory, said('open', 'a', 'more', 'b', 'on', day=DAY_TWO), arrives=False)
     assert days(send(memory, said('open', 'a', 'more', 'b', 'on', day=DAY_THREE))) == [DAY_ONE, DAY_THREE]
+
+
+def test_random_chats_repeat_what_they_sent_and_end_with_today():
+    """Days that pass or go back, replaced processes, edits, retries and requests that never left, in any order."""
+    def date(day):
+        return f'2031-{1 + day // 28:02}-{1 + day % 28:02}'
+    for seed in range(300):
+        draw, memory, today = random.Random(seed), admission.DateMemory(), 0
+        texts, started, live, before = ['open'], 0, [], None
+        for step in range(40):
+            act = draw.random()
+            if act < .12:
+                today = max(0, today + draw.choice((1, 1, 1, 2, -1)))
+            if act > .93 and len(texts) > 1:
+                started, live = today, []
+            if .85 < act < .9 and len(texts) > 4:
+                texts[draw.randrange(3, len(texts))] += '!'
+                started, live, before = today, [], None
+            if before and draw.random() > .1:
+                texts += [f'a{len(texts)}', draw.choice(('yes', 'ok', f'u{len(texts)}'))]
+            if date(today) != (live[-1][1] if live else date(started)):
+                live.append((len(texts), date(today)))
+            sent = send(memory, said(*texts, day=date(started), live=live), arrives=(arrives := draw.random() > .05))
+            assert days(sent)[-1] == date(today), (seed, step)
+            assert before is None or sent[:len(before)] == before, (seed, step)
+            before = sent if arrives else before
 
 
 def test_a_text_and_its_block_list_are_the_same_row():

@@ -327,7 +327,7 @@ def _replay_dates(messages, memory):
         return False, None  # no environment message, or a date alone
     rows, announced, marks = [], [], []
     for row in messages:
-        if row['role'] == 'system' and row is not env and rows and rows[-1]['role'] == 'user':
+        if row['role'] == 'system' and row is not env and rows and (rows[-1]['role'] == 'user' or rows[-1] is env):
             line, block = _date_text(row)
             day = _DATE_LINE.fullmatch(line) or _LIVE_DATE.match(line)
             if day and len(line) <= 512:
@@ -344,10 +344,11 @@ def _replay_dates(messages, memory):
     if opened is not None:  # a conversation that opens takes native's layout, whatever opened alike before it
         with memory.lock:
             for sent in memory.sent:
-                # First a history this request continues, then the same one asked again, then one it left at some row (an
-                # edit): a job that opens and answers alike every day continues today's opening, not yesterday's run.
+                # First the request sent last, asked again; then a history this one continues, the same as an earlier
+                # one, one it left at some row (an edit): a job that opens and answers alike every day continues
+                # today's opening, not yesterday's run.
                 n, size = _common_rows(sent[1], keys), len(sent[1]) // 8
-                rank = (2 if n == size < len(rows) else 1 if n == size else 0, n)
+                rank = ((3 if sent is memory.sent[-1] else 1) if n == size == len(rows) else 2 if n == size else 0, n)
                 if rank >= best and (n > opened or n == size):
                     base, repeated, best = sent, n, rank
     if base is None:
@@ -356,8 +357,11 @@ def _replay_dates(messages, memory):
     first = _DATE_LINE.fullmatch(line)[1]
     # A live native's own rows stay where it put them, unless that day is already said there; what a new native brings
     # has no place yet.
+    known = [date[:2] for date in dates]
     for date in announced:
-        if _LIVE_DATE.match(date[2]) and date[1] != next((d[1] for d in reversed(dates) if d[0] <= date[0]), first):
+        if date[:2] in known:
+            known.remove(date[:2])
+        elif _LIVE_DATE.match(date[2]) and date[1] != next((d[1] for d in reversed(dates) if d[0] <= date[0]), first):
             dates = sorted(dates + [date], key=lambda d: d[0])
     _, day, text, scalar = announced[-1] if announced else (0, front[1], front[0], isinstance(env['content'], str))
     if day != (dates[-1][1] if dates else first):
