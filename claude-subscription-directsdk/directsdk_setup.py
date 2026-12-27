@@ -204,9 +204,10 @@ def _version_env(env):
     """The env for the ``--version`` probe: PATH/HOME, proxies and the CA settings, none of Hermes' credentials.
 
     The probe only needs to start the binary, not a login or a backend override, so it gets a scrubbed copy of
-    ``env``; the caller's mapping is left as it was (#1046).
+    ``env``; the caller's mapping is left as it was (#1046). It uses no login, so one the scrub would refuse as
+    ambiguous is only dropped here: a raise would end the plugin's import, which resolves `claude`.
     """
-    return scrub_hermes_internal_env(drop_api_credentials(dict(env)))
+    return scrub_hermes_internal_env(drop_api_credentials(dict(env)), login=False)
 
 
 def _cli_version(exe, env):
@@ -344,7 +345,7 @@ def drop_api_credentials(env):
 _scrub_unavailable_logged = False
 
 
-def scrub_hermes_internal_env(env, keep=()):
+def scrub_hermes_internal_env(env, keep=(), *, login=True):
     """Strip the credential names a Hermes subprocess never carries (#514).
 
     Hermes loads the launch profile's ``.env`` into ``os.environ``, and a multiplexed gateway serves
@@ -358,7 +359,8 @@ def scrub_hermes_internal_env(env, keep=()):
     survive the scrub: the setup probe's ``_first_party`` gate reads the inherited backend
     overrides off the child, so a probe keeps those and the relay replaces the base URL.
     An inherited Claude login selector that is also a provider credential fails before profile
-    login selection so scrubbing it cannot silently choose a different account.
+    login selection so scrubbing it cannot silently choose a different account (``login=False``: a child
+    that signs in nowhere just loses it).
     """
     try:
         try:
@@ -384,7 +386,7 @@ def scrub_hermes_internal_env(env, keep=()):
         login_names += ("USERPROFILE",)
     for key in list(env):
         upper = key.upper()
-        if upper in login_names and upper in registered and env[key]:
+        if login and upper in login_names and upper in registered and env[key]:
             raise ClaudeCodeLoggedOut(
                 f"Claude Code refuses inherited login because {upper} is also declared as a Hermes provider credential")
         if upper in kept:

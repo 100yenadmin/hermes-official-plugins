@@ -107,3 +107,23 @@ def test_version_probe_scrubs_hermes_credentials(tmp_path):
     assert seen["PATH"] == str(tmp_path) and seen["HOME"] == str(tmp_path)
     assert seen["HTTP_PROXY"] == "http://127.0.0.1:9"
     assert env["ANTHROPIC_API_KEY"] == "sk-ant-test"  # the caller's env is not mutated
+
+
+def test_a_login_name_declared_as_a_provider_key_does_not_break_resolution(profile, tmp_path):
+    """A turn refuses that ambiguous login with its own sentence; the version probe signs in nowhere. Importing the
+    plugin resolves `claude`, so a raise here would take the whole provider away."""
+    from hermes_cli.config import get_config_path
+    get_config_path().write_text("custom_providers:\n  - name: test\n    key_env: CLAUDE_CODE_OAUTH_TOKEN\n", encoding="utf-8")
+    exe, seen = tmp_path / "claude", {}
+    exe.write_text("#!/bin/sh\n")
+    exe.chmod(0o755)
+
+    def run(argv, **kwargs):
+        seen.update(kwargs["env"])
+        return type("Done", (), {"stdout": "2.1.354 (Claude Code)"})()
+
+    env = {"PATH": str(tmp_path), "HOME": str(tmp_path), "CLAUDE_CODE_OAUTH_TOKEN": "fixture-token"}
+    d._cli_versions.clear()
+    with patch.object(d.subprocess, "run", side_effect=run):
+        assert d._resolve(None, env) == [str(exe)]
+    assert seen["HOME"] == str(tmp_path) and "CLAUDE_CODE_OAUTH_TOKEN" not in seen
