@@ -398,24 +398,21 @@ def test_compaction_starts_fresh_date_memory(dated_rig, rig):
     assert len(dates) == 1 and DAY_TWO in str(dates[0])
 
 
-def test_date_cache_marks_move_off_the_date(dated_rig, rig, caplog):
+def test_date_cache_marks_move_off_the_date(dated_rig, rig):
     client = rig.client()
     client.env.update(FAKE_CLOCK=str(dated_rig), FAKE_DATE_FOUR_MARKS='1')
     history = [{'role': 'user', 'content': 'opening for marks'}]
     round_step(rig, client, history)
     dated_rig.write_text(DAY_TWO)
-    with caplog.at_level('DEBUG', logger='admission'):
-        at_midnight = round_step(rig, client, history)
-        directsdk._session_shutdown()
-        after = round_step(rig, client, history)
+    at_midnight = round_step(rig, client, history)
+    directsdk._session_shutdown()
+    after = round_step(rig, client, history)
     for body in (at_midnight, after):
         dates = date_rows(body)
         assert len(dates) == 2 and _breakpoints(dates[-1]) == 0
         assert _breakpoints(body) == 4
         newest_user = next(row for row in reversed(body['messages']) if row['role'] == 'user')
         assert _breakpoints(newest_user) == 1
-    assert [r.getMessage() for r in caplog.records if r.name == 'admission' and 'date row' in r.getMessage()] == [
-        'date row added', 'date row restored']
 
 
 @pytest.mark.parametrize('session', [True, False], ids=['session', 'per-call'])
@@ -432,23 +429,95 @@ def test_a_job_that_opens_alike_every_day_only_ever_sees_today(dated_rig, rig, s
         directsdk._session_shutdown()
 
 
-def test_two_branches_of_a_chat_keep_their_own_date_rows():
-    """Branches share how the chat opened: a date one of them sent stays remembered while the other one asks."""
-    def request(*tail):
-        rows = [('user', 'open'), ('system', "Env\n\nToday's date is 2031-02-02."), ('assistant', 'a'), *tail]
-        return [{'role': role, 'content': [{'type': 'text', 'text': text}]} for role, text in rows]
+def said(*texts, day=DAY_ONE, live=()):
+    """A request as native builds it: texts take turns (user first), the environment behind the first one. `day` is the
+    environment's date; `live` holds (texts before it, day) of the rows a running native adds itself."""
+    rows = [{'role': 'assistant' if i % 2 else 'user', 'content': [{'type': 'text', 'text': text}]} for i, text in enumerate(texts)]
+    for at, new in sorted(live, reverse=True):
+        rows.insert(at, {'role': 'system', 'content': f"The date has changed. Today's date is now {new}. No need to announce it."})
+    rows.insert(1, {'role': 'system', 'content': f"Env\n\nToday's date is {day}."})
+    return rows
+
+
+def send(memory, rows, arrives=True):
+    """What goes upstream for `rows`, as text; `arrives` False is a request that never left."""
+    _, record = admission._replay_dates(rows, memory)
+    if arrives and record:
+        admission.remember_dates(type('Gate', (), {'staged_dates': (memory, record)})())
+    return [row['content'] if isinstance(row['content'], str) else row['content'][0]['text'] for row in rows]
+
+
+def days(sent):
+    return [text[-11:-1] if text.startswith('Env') else text.split('date is ')[1].removeprefix('now ')[:10] for text in sent if 'date is' in text]
+
+
+def test_dates_follow_only_as_far_as_the_history_repeats():
     memory = admission.DateMemory()
-    memory.front = ('2031-02-01', "Today's date is 2031-02-01.")
-    left, right = (('user', 'left'),), (('user', 'right'),)
-    first = {}
-    for name, tail in (('left', left), ('right', right), ('left', left), ('right', right)):
-        body = request(*tail)
-        assert admission._replay_dates(body, memory)
-        assert [m['role'] for m in body] == ['user', 'system', 'assistant', 'user', 'system']
-        assert first.setdefault(name, body) == body
-    later = request(*left, ('assistant', 'b'), ('user', 'more'))
-    assert admission._replay_dates(later, memory) and later[:5] == first['left']
-    assert len(memory.later) == 2
+    send(memory, said('open'))
+    send(memory, said('open', 'a', 'yes', day=DAY_TWO))
+    long = send(memory, said('open', 'a', 'yes', 'b', 'ok', day=DAY_THREE))
+    assert days(long) == [DAY_ONE, DAY_TWO, DAY_THREE]
+    # The old "yes" is edited and said again later: its date must not follow it behind the newer one.
+    edited = send(memory, said('open', 'a', 'no', 'b', 'ok', 'c', 'yes', day=DAY_THREE))
+    assert days(edited) == [DAY_ONE, DAY_THREE] and DAY_THREE in edited[-1]
+    more = send(memory, said('open', 'a', 'no', 'b', 'ok', 'c', 'yes', 'd', 'on', day=DAY_THREE))
+    assert more[:len(edited)] == edited and days(more) == [DAY_ONE, DAY_THREE]
+
+
+@pytest.mark.parametrize('live', [True, False], ids=['announced by a running native', 'brought by a new one'])
+def test_a_date_can_go_back(live):
+    memory = admission.DateMemory()
+    send(memory, said('open'))
+    there = send(memory, said('open', 'a', 'flying west', day=DAY_TWO))
+    back = (said('open', 'a', 'flying west', 'b', 'landed', live=((3, DAY_TWO), (5, DAY_ONE))) if live
+            else said('open', 'a', 'flying west', 'b', 'landed', day=DAY_ONE))
+    sent = send(memory, back)
+    assert days(sent) == [DAY_ONE, DAY_TWO, DAY_ONE] and sent[-1].endswith((f'{DAY_ONE}.', 'announce it.'))
+    if not live:
+        assert sent[:len(there)] == there
+
+
+def test_chats_that_open_alike_do_not_disturb_each_other():
+    memory = admission.DateMemory()
+    send(memory, said('daily report'))
+    first = send(memory, said('daily report', 'a', 'more', day=DAY_TWO))
+    assert days(send(memory, said('daily report', day=DAY_THREE))) == [DAY_THREE]
+    assert days(send(memory, said('daily report', 'other answer', 'more', day=DAY_THREE))) == [DAY_THREE]
+    again = send(memory, said('daily report', 'a', 'more', 'b', 'and', day=DAY_THREE))
+    assert again[:len(first)] == first and days(again) == [DAY_ONE, DAY_TWO, DAY_THREE]
+
+
+def test_a_branch_keeps_its_own_dates():
+    memory = admission.DateMemory()
+    send(memory, said('open', 'a', 'left', 'b', 'yes'))
+    send(memory, said('open', 'a', 'right', 'b'))
+    right = send(memory, said('open', 'a', 'right', 'b', 'yes', day=DAY_TWO))
+    left = send(memory, said('open', 'a', 'left', 'b', 'yes', 'c', 'go', live=((7, DAY_TWO),)))
+    assert days(right) == days(left) == [DAY_ONE, DAY_TWO]
+    assert DAY_TWO in left[-1] and left[-2] == 'go' and DAY_TWO not in left[6]
+
+
+def test_a_request_that_never_left_is_not_remembered():
+    memory = admission.DateMemory()
+    send(memory, said('open', 'a', 'more'))
+    send(memory, said('open', 'a', 'more', 'b', 'on', day=DAY_TWO), arrives=False)
+    assert days(send(memory, said('open', 'a', 'more', 'b', 'on', day=DAY_THREE))) == [DAY_ONE, DAY_THREE]
+
+
+def test_a_text_and_its_block_list_are_the_same_row():
+    result = {'type': 'tool_result', 'tool_use_id': 't'}
+    rows = [{'role': 'user', 'content': [{**result, 'content': form, 'cache_control': {'type': 'ephemeral'}}]}
+            for form in ('out', [{'type': 'text', 'text': 'out'}])] + [{'role': 'user', 'content': 'out'}, {'role': 'user', 'content': [{'type': 'text', 'text': 'out'}]}]
+    keys = [admission._row_key(row) for row in rows]
+    assert keys[0] == keys[1] != keys[2] == keys[3]
+
+
+def test_a_chat_in_use_keeps_its_date_memory():
+    memory = directsdk._date_memory('used', 'sonnet', '1h')
+    for i in range(600):
+        directsdk._date_memory(f'other-{i}', 'sonnet', '1h')
+        if i % 100 == 0:
+            assert directsdk._date_memory('used', 'sonnet', '1h') is memory
 
 
 def test_date_memory_is_bounded():

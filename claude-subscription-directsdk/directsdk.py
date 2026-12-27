@@ -5,6 +5,7 @@ import asyncio
 import atexit
 import base64
 import copy
+import functools
 from collections import OrderedDict, deque
 from contextlib import suppress
 import hashlib
@@ -371,8 +372,7 @@ def _validated_image_media(data):
     with _IMAGE_ENCODINGS_LOCK:
         if key not in _IMAGE_ENCODINGS:
             try:
-                raw = ''.join(data.split())
-                raw = base64.b64decode(raw + '=' * (-len(raw) % 4), validate=True)
+                raw = base64.b64decode(''.join(data.split()), validate=True)
                 _IMAGE_ENCODINGS[key] = (_sniff_image_media_type(raw) or '') if raw else None
             except ValueError:
                 _IMAGE_ENCODINGS[key] = None
@@ -998,8 +998,7 @@ _DATE_MEMORIES_LOCK = threading.Lock()
 
 
 def _date_memory(*key):
-    """The dates one conversation has sent (native session id, model, cache tier), for this process's lifetime. Chats
-    that open alike share it; each remembered date applies only where its own row is found."""
+    """The dates a conversation has sent (by native session id, model and cache tier), for this process's lifetime."""
     with _DATE_MEMORIES_LOCK:
         if key not in _DATE_MEMORIES:
             _DATE_MEMORIES[key] = DateMemory()
@@ -1820,7 +1819,8 @@ class Client:
                 command = native_command(resolved, kwargs['model'], root, body, system, mcp, env)
                 session_id = conversation_session_id(system, frames)
                 if not request.admission.one_shot:
-                    request.admission.date_memory = _date_memory(session_id, kwargs['model'], env.get('CLAUDE_CODE_PROMPT_CACHE_TTL'))
+                    request.admission.date_memory = functools.partial(
+                        _date_memory, session_id, kwargs['model'], env.get('CLAUDE_CODE_PROMPT_CACHE_TTL'))
                 # Streamed tool arguments stay on unless this conversation's came back invalid (#164 #221 #326).
                 request.admission.eager = session_id not in _BUFFER_TOOL_INPUT
                 command += ['--session-id', session_id]
@@ -2466,7 +2466,7 @@ class Client:
         queried = frames[-1]['message']['content']
         session.admission = relay(upstream, timeout, queried=queried, first_turn={})
         key = (session_id, kwargs['model'], env.get('CLAUDE_CODE_PROMPT_CACHE_TTL'))
-        session.admission.date_memory = _date_memory(*key)
+        session.admission.date_memory = functools.partial(_date_memory, *key)  # looked up per request, so a live chat stays in it
         # The native this rebuild retired in the checkout just before: its last row profile (log only).
         session.admission.parity_prev, session.parity_prev = getattr(session, 'parity_prev', None), None
         try:  # session.21, off by default: the rebuild mark goes at the last row equal to the retired native's request
