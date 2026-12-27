@@ -318,7 +318,7 @@ def rig(tmp_path, monkeypatch):
     native = tmp_path / 'native.py'
     native.write_text(NATIVE)
     spawns = tmp_path / 'spawns.jsonl'
-    env = {'PATH': os.defpath, 'HOME': str(tmp_path), 'ANTHROPIC_BASE_URL': f'http://127.0.0.1:{upstream.server.server_port}',
+    env = {'PATH': os.defpath, 'HOME': str(tmp_path), 'USERPROFILE': str(tmp_path), 'ANTHROPIC_BASE_URL': f'http://127.0.0.1:{upstream.server.server_port}',
            'CLAUDE_SUBSCRIPTION_DIRECTSDK_SESSION_MODE': '1', 'SPAWNS': str(spawns)}
     clients = []
     def client(drop=(), *, api_key=None):
@@ -2508,3 +2508,19 @@ def test_a_failing_cold_lookup_leaves_the_spawn_in_session_mode(rig, monkeypatch
     monkeypatch.setattr(directsdk, '_last_profile', broken)
     messages = [{'role': 'user', 'content': 'hello'}]
     assert step(rig.client(), messages).usage.model_dump()['native_admission']['session'] == 'cold'
+
+
+def test_the_name_of_the_model_that_answered_never_moves_a_session(rig):
+    """The reply names Claude's own model (`claude-opus-5-6`) whatever was asked for (`opus`, `...[1m]`); the session
+    goes by what was asked for, so a chat stays on its native and a replay still finds its history."""
+    rig.upstream.reply = lambda n, body: sse(f'm{n}', [{'type': 'text', 'text': f'answer {n}'}], 'end_turn').replace(b'"sonnet"', b'"claude-opus-5-6"')
+    for spawns, asked in enumerate(('opus', 'claude-opus-5-6[1m]'), 1):
+        client, messages = rig.client(), [{'role': 'user', 'content': f'hello {asked}'}]
+        for expected in ('cold', 'reused', 'reused'):
+            reply = client.create(model=asked, messages=messages, tools=TOOLS)
+            assert reply.model == 'claude-opus-5-6' and reply.usage.native_admission.session == expected
+            chunks = list(client.create(model=asked, messages=messages + [as_history(reply), {'role': 'user', 'content': 'on'}], tools=TOOLS, stream=True))
+            assert chunks[-1].model == 'claude-opus-5-6' and chunks[-1].usage.native_admission.session == 'reused'
+            messages += [as_history(reply), {'role': 'user', 'content': 'on'}, as_history(chunks[-1]._response), {'role': 'user', 'content': 'more'}]
+        assert len(rig.spawned()) == spawns
+        assert all(s['argv'][s['argv'].index('--model') + 1] == 'claude-opus-5-6[1m]' for s in rig.spawned())

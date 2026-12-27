@@ -60,6 +60,28 @@ def npm_modules(exe):
     return None
 
 
+def shim_modules(exe):
+    """The ``node_modules`` folder of the Claude Code that npm's Windows shim ``exe`` (``claude.cmd``) starts, or None:
+    the package beside the shim (a global install) or above its ``.bin`` (a project's)."""
+    shim = Path(os.path.abspath(exe))
+    if shim.suffix.lower() not in ('.cmd', '.ps1'):
+        return None
+    modules = shim.parent.parent if shim.parent.name == '.bin' else shim.parent / 'node_modules'
+    return modules if modules.joinpath(*PACKAGE_PARTS).is_dir() else None
+
+
+def update_hint(exe):
+    """The update to run by hand. On a Windows npm copy `claude update` leaves npm without permission for the install
+    script, and npm 12 then takes the binary away without fetching the new one."""
+    modules = (npm_modules(exe) or shim_modules(exe)) if os.name == 'nt' and exe else None
+    if modules is None or not (modules.parent / 'claude.cmd').is_file():
+        return 'claude update'
+    package, prefix = '/'.join(PACKAGE_PARTS), str(modules.parent)
+    if set(' \t&|^<>()%!"') & set(prefix):
+        prefix = f'"{prefix}"'
+    return f'npm install --global --allow-scripts={package} --prefix {prefix} {package}@latest'
+
+
 def identity(resolved):
     """The installed binary a resolved command runs: its real path, mtime and size, plus any fixed arguments, and
     the npm package's manifest when it lives in one. Stat-only. None when the binary cannot be read."""

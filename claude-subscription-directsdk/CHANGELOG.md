@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.5.11+session.28] - Unreleased
+
+Upstream 0.5.11, in both modes. Where session mode has a path of its own, the fix is there too.
+
+- A picture whose label is wrong (a JPEG screenshot marked PNG) is sent with its real type, and one Claude cannot read becomes a short note. Before, one such picture in a tool result failed every later message of the chat. In session mode it goes to the live process, which gets the same blocks a replay sends. Chats without pictures keep their exact bytes.
+- A process that is stopped while it refreshes your Claude login saves it first (at most a minute; nobody waits for it). This covers a cancelled request, one that lingers after its answer, and every end of a session: a changed chat, an idle or full pool, stalled input. (A gateway that is stopped does not end Claude Code itself; it only closes its input.) Before, the login could be lost.
+- A complete answer is kept when Claude Code dies or hangs before its closing line, comes back unstreamed, or holds a Unicode line separator. In session mode the next message then replays the chat on a new process.
+- An overload, limit or server error inside a started stream keeps its status, and a lost network names the host instead of `ANTHROPIC_BASE_URL`. A connection cut during TLS, or a server that hangs up without answering, counts as a connection failure, so Hermes retries it.
+- **An answer that stops halfway no longer holds a chat for 15 minutes.** The limit of 180 s without data was fooled when only keep-alive pings kept coming. In the middle of a text or a tool call pings no longer count, so Hermes hears of it after 180 s and goes on. Before the first word and while Claude thinks it stays as patient as before (direct API only, not behind `upstream_url`).
+- A connection that never finishes opening fails after 30 s per address instead of the whole request timeout.
+- A step that starts while an update replaces Claude Code waits for it, up to 60 s, and a live session carries on afterwards. (Hermes looks the command up anew for each message, so a message that starts in that moment can still get another installed copy.)
+- A `CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND` that points nowhere falls back to the installed `claude` for messages too. A pinned copy that has already run here is waited for first.
+- With `extra_usage: ask` or `stop`, a refusal stands until the limit resets, and a changed mode or `extra_usage_reserve_percent` applies to the next message.
+- `/usage` shows a `claude setup-token` login the limits from its last reply, and no longer tells it to log in.
+- Raising `max_concurrent` reaches the calls already waiting.
+- A reply names the model that answered, not the short name asked for. Sessions still go by the model asked for.
+- 1Password's Connect and `op signin` logins never reach Claude Code, and the `claude --version` check inherits none of Hermes' credentials. That check never fails on an ambiguous login, and loading the plugin no longer runs it: that would have made Hermes build its list of blocked provider keys too early.
+- Private folders with the system prompt that a killed Hermes left behind are deleted: a request's after a day, a session's after a week. Each session step marks its folder as in use.
+- Windows: Claude Code is ended even when `taskkill` fails, and the "needs a newer Claude Code" message gives an npm copy the command that updates it safely.
+- Session mode: once Claude Code changes a picture that the plugin's limits let through (an update with smaller limits, say), later pictures are replayed until Hermes restarts. Before, every such picture ended the process and the next step started cold.
+- `evals/directsdk_image_limits.py` measures Claude Code's limits again, not the plugin's own.
+- **Left out from upstream:**
+  - The changes to its background Claude Code updater: this plugin never updates Claude Code. Only the hint for Windows npm copies is taken.
+  - Its new import of Hermes' child-env rules: ours already reads both places, also when the new one is an empty folder.
+- **Still different in session mode:** a request that fails before its answer starts is not sent a second time by Claude Code; Hermes retries it.
+
 ## [0.5.10+session.27] - Unreleased
 
 - Session mode: a tool result with small PNG or JPEG images goes to the live native instead of starting a new one. Larger images, other list content and any image native changed are replayed as before.

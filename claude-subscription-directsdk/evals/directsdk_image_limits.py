@@ -8,6 +8,7 @@ root = Path(__file__).resolve().parents[1]; D = Path(sys.argv[2])
 sys.path[:0]=[str(root),str(root/'evals')]; import directsdk_cache_continuity as cc
 base=tempfile.mkdtemp(prefix='sizes-'); core=os.environ.get('PYTHONPATH', ''); os.environ.clear(); os.environ.update(cc.isolated_env(base,1,True),TMPDIR=tempfile.gettempdir(),HERMES_DISABLE_LAZY_INSTALLS='1',PYTHONPATH=core)
 spec=importlib.util.spec_from_file_location('sizes_directsdk',root/'directsdk.py'); native=importlib.util.module_from_spec(spec); spec.loader.exec_module(native)
+native.SESSION_IMAGE_CHARS=native.SESSION_IMAGE_SIDE=10**9  # measure Claude Code's limit, not the plugin's own
 with ThreadingHTTPServer(('127.0.0.1',0),cc.Peer) as peer:
     peer.wires,peer.tool_count,peer.paths,peer.signers=[],1,[],{}; peer.timings,peer.stream,peer.stream_gap,peer.long_tool=[],False,0,False
     threading.Thread(target=peer.serve_forever,daemon=True).start(); client=native.Client(command=sys.argv[1],env=cc.isolated_env(base,peer.server_port,True,True),timeout=240)
